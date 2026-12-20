@@ -1,7 +1,7 @@
 # Plays a slicer's G-code file through the end-to-end simulation (printer + this host's core + the simulated
 # P3 with its real job module) and reports what matters: joints at the nozzle against the tool changes, speed
 # factor, pauses, starving, buffer references, M220 lines of the file while the P3 limits the speed.
-# usage: P3_EXTRAS=<klipper_p3_CM3>/klippy/extras python3 -P sim/sim_file.py <file.gcode> [options]
+# usage (from the top folder): python3 -P sim/sim_file.py <file.gcode> [options]
 #   --splice-offset MM    joint after the tool change (the host's splice_offset), default 0
 #   --tool-map 0:1,1:2    tool -> input (default T<n> -> input n+1)
 #   --scale A             the printer's true string mm per E mm (default 1.01)

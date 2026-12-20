@@ -2,7 +2,7 @@
 # on fake Klipper objects, a filament path model (strands, cut, splice in the hot core), the buffer loop
 # with its switches, a filament encoder with configurable errors (scale, noise, slips) and a simulated clock.
 # A printer model is plugged in as PRN (an object with .on and .step(t)).
-# Set P3_EXTRAS to the klippy/extras directory of klipper_p3_CM3 before importing.
+# The P3 modules come from klippy/extras of klipper_p3_CM3 (a checkout next to this repository, or P3_EXTRAS=<dir>).
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 # Path coordinate x = mm past the home_1 trigger. Filament = strands [tail, head]; an input's strand is
@@ -31,7 +31,16 @@ def TRACE():
         m = '%s/%s %s' % (job.state, job.step, job.message)
         if m != _last[0]:
             _last[0] = m; print('    %7.1f %s | loop %.1f enc %.1f head %.1f' % (clock.t, m, OUT.loop, enc.get_position(), sp.head))
-EX = os.environ.get('P3_EXTRAS') or sys.argv[1]
+def _p3_extras():
+    # P3_EXTRAS=<dir>, else klippy/extras of a klipper_p3_CM3 checkout next to this repository or in the home folder
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+    for d in (os.environ.get('P3_EXTRAS'), os.path.join(root, '..', 'klipper_p3_CM3', 'klippy', 'extras'),
+              os.path.expanduser('~/klipper_p3_CM3/klippy/extras')):
+        if d and os.path.exists(os.path.join(d, 'p3_job.py')):
+            return d
+    raise SystemExit('P3 modules not found: clone https://github.com/XylenC4/klipper_p3_CM3 next to this repository'
+                     ' or set P3_EXTRAS=<its klippy/extras>')
+EX = _p3_extras()
 pkg = types.ModuleType('extras'); pkg.__path__ = [EX]; sys.modules['extras'] = pkg
 PI = importlib.import_module('extras.p3_inputs'); PS = importlib.import_module('extras.p3_splice')
 PJ = importlib.import_module('extras.p3_job')
@@ -440,6 +449,7 @@ class Usage:
     def session_end(s): s.session = False; s.end_of_procedure()
 USAGE = Usage()
 inp = PI.P3Inputs(Cfg()); sp = PS.P3Splice(Cfg()); job = PJ.P3Job(JobCfg())
+inp.path_cal_id = 'sim'            # path calibration done
 for e in ('klippy:mcu_identify', 'klippy:connect'):
     for f in pr.h.get(e, []): f()
 STOP_XY = (650, 330)

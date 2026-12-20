@@ -1,26 +1,26 @@
 # Klipper P3 host link (printer side)
 
-Printer-side plugin that drives a **P3 filament splicer** running
-[klipper_p3_CM3](https://github.com/XylenC4/klipper_p3_CM3). The printer's Klipper/Moonraker reads the print
+Printer-side plugin that drives a **P3 filament splicer** running [klipper_p3_CM3](https://github.com/XylenC4/klipper_p3_CM3). The printer's Klipper/Moonraker reads the print
 file, tells the P3 which filament lengths to splice from which input, and keeps both machines in step while
 the print runs.
 
 > **Status: work in progress, tested in simulation only** (no real printer + P3 run yet). Not affiliated
 > with or endorsed by the maker of the device.
 
-## Repositories
+## Where things are
 
-| Repository | Runs on | Content |
+| Place | Runs on | Content |
 |---|---|---|
-| [klipper_p3_CM3](https://github.com/XylenC4/klipper_p3_CM3) | P3 (its CM3) | P3 hardware modules, screen, MCU tools; gets the new `p3_job` module (see below) |
-| **klipper_p3_link** (this one) | printer host | Moonraker component (link to the P3), Klipper extra (tools, pause, UI), G-code planner, simulation |
+| [klipper_p3_CM3](https://github.com/XylenC4/klipper_p3_CM3) | P3 (its CM3) | P3 hardware modules, screen, MCU tools, the `p3_job` module (see below) |
+| **klipper_p3_link** (this repository) | printer host | Moonraker component (link to the P3), Klipper macros, G-code planner, simulation |
 | [XylenC4/klipper `p3-mcu`](https://github.com/XylenC4/klipper/tree/p3-mcu) | P3 MCU | MCU firmware overlay |
 
 | Path | Content |
 |---|---|
 | `moonraker/components/p3_link/` | Moonraker component (symlinked into Moonraker): `__init__.py` connection to the P3, printer status, remote methods; `core.py` state machine without I/O; `planner.py` splice plan from the G-code file |
-| `config/p3_host.cfg` | Klipper macros: `SPLICER_PRINT_START`, `SPLICER_PRINT_END`, `T0`-`T7`, `SPLICER_CALIBRATE`, `SPLICER_PUSH`, `SPLICER_FEED`, `SPLICER_COLOR_SEEN`, `SPLICER_LOADED`, `SPLICER_UNLOAD`, `SPLICER_STATUS` |
+| `config/p3_host.cfg` | Klipper macros: `SPLICER_PRINT_START`, `SPLICER_PRINT_END`, `T0`-`T7`, `SPLICER_CALIBRATE`, `SPLICER_PUSH`, `SPLICER_FEED`, `SPLICER_COLOR_SEEN`, `SPLICER_LOAD_RETRY`, `SPLICER_UNLOAD`, `SPLICER_STATUS` |
 | `tools/install.sh` | links the component and the macros |
+| `tools/splice_offset_tool.html` | splice offset calibration: a page (open it in a browser, no server) that generates a single-layer test G-code: rows of pad, straight line with a tool change at a trial offset, pad; a scale in mm of filament under every line; reading: `splice_offset = current + row value - scale reading` |
 | `sim/` | simulation: `p3world.py` (the real P3 modules of klipper_p3_CM3 on a simulated filament path, buffer, encoder with errors), `sim_e2e.py` (printer playing G-code + this component's core + the P3), `gcodegen.py` (synthetic slicer output) |
 | `tests/` | `test_planner.py`, `test_component.py` (component against a fake P3 Moonraker over WebSocket; needs tornado) |
 
@@ -100,7 +100,7 @@ port: 80
   next cut covers a full refill (min → max) at the printer's **peak rate of the last minute** (a purge tower
   after slow perimeters) plus `calibration_clearance`; this is re-checked while the buffer drains and the
   calibration is cancelled (refill at once) when it no longer holds. While it runs the P3 reports the
-  buffer as full to the printer (no slow-down for a calibration it can recover from).
+  buffer as full to the printer (slower only just before the sensor).
 - Prints with many short segments leave no room for MIN calibrations: the scale then comes from the
   **first start calibration** (the printer extrudes slowly while the P3 takes MIN references, no splice
   follows) and from earlier prints (stored by the host, `JOB_START SCALE=`).
@@ -118,15 +118,18 @@ port: 80
 - **Feed rate is limited to the P3's configured capabilities.** Klipper cannot cap the E rate of print moves
   directly, so the plugin sets `M220` ahead of time from the parsed E rate.
 - Before the print: warning for segments too short / too fast, with the speed factor they would need.
-- **Margin** (seconds the printer can go on): while the P3 splices its drive stands, so the margin is
-  usable buffer / printer rate − splice time left. Between splices the P3 refills at its feed speed (15 mm/s,
-  far above a print's filament rate): no limit then. (A margin over the whole print slowed it down for nothing:
-  94 mm of buffer last only 27 s at 3.5 mm/s.)
+- **Speed while the P3 splices:** the drive stands, the printer lives on the buffer. The P3 reports the filament rate
+  (`rate_limit`, string mm/s) that brings the buffer down to `buffer_min` + `buffer_threshold` (5 mm, `[p3_job]`) and not
+  further: it knows from its last splices when the cut piece (44 mm) and the post-splice moves (31 mm) are pushed in.
+  The host turns it into `M220` with what the printer really took in the last seconds at 100 %. Before a cut the
+  printer empties the buffer at full speed, slower only from `slow_lead` (4) s ahead. While the buffer is low after a
+  splice: not faster than the refill. MIN calibration: full speed until shortly before the sensor, then
+  `calibration_rate` (1.5 mm/s).
 - **The file's own M220:** slicers reset the speed with `M220 S100` at every tool change (PrusaSlicer's wipe
   tower). A speed factor the host did not send is taken back to the host's own when it is 100 %; any other
   value counts as the user's.
-- **P3 falls behind:** first **slow down** (M220 step by step down to a floor), then **PAUSE** if the margin
-  still runs out. **Resume automatically** once the margin is back (with hysteresis); P3 *errors* need a
+- **P3 falls behind:** the speed goes down to `min_factor` (20 %), then **PAUSE** when the buffer is about to run
+  empty (`rate_pause`). **Resume automatically** once the margin is back (with hysteresis); P3 *errors* need a
   manual resume.
 
 ## 6. P3 side: `p3_job` module (in klipper_p3_CM3)
@@ -145,22 +148,41 @@ port: 80
 ### First start-up (manual, once per printer)
 On the P3 screen: Menu -> *Printer link calibration* (the printer host carries out the printer actions; they
 are requests in the P3 status, `JOB_REQUEST`, answered on the screen):
-1. **Filament type** of both inputs (PLA 210 / PETG 240 / ABS 250 / ASA 255; nozzle temperature of step 6,
+1. **Filament type** of both inputs (PLA 210 / PETG 240 / ABS 250 / ASA 255; nozzle temperature of step 5,
    material pair of step 2) and the two inputs (clearly different colours).
 2. **Splice settings** for that material pair (heat / compression / cooling offsets, `JOB_SPLICE_SETTINGS`).
-3. **Tube length** P3 -> extruder (estimate).
-4. The P3 splices the colour change and **pushes the filament to 50 mm before the tube end**.
-5. **To the extruder gears** by hand: P3 push / back (back retracts until the encoder sees the tip move: the
-   buffer loop shortens first). *Grab test*: the extruder moves -1 / +1 mm (FORCE_MOVE when the nozzle is cold,
-   `[force_move]` in p3_host.cfg) and the screen shows what the encoder saw; then *Gripped* -> **offset 1: P3
-   outlet -> extruder** with the first extrusion.
-6. **Heat the nozzle** (button), extrude to the nozzle (-10 / -2 / +2 / +10 / +50; 3 mm (`feed_keep`) always
-   stay in the gears). The P3 keeps the buffer 30 mm below full meanwhile (`load_reserve`, both ways: it
-   takes back what -10 / -2 push into it; only once gripped: with a free tip a refill would push the tip out).
-7. **Colour changed** when the colour changes from input A to input B at the nozzle (the joint; the screen
+3. The P3 splices the colour change: the first piece is as short as it can splice (`first_min`, ~142 mm) + 5 mm
+   (`cal_first_margin`). Then it feeds the tip **just out of its outlet** (`cal_load_out`, 100 mm past the encoder).
+4. **To the extruder gears** by hand: P3 push / back, +200 and +100 for the tube (back retracts until the encoder
+   sees the tip move: the buffer loop shortens first). *Grab test*: the extruder moves -1 / +1 mm (FORCE_MOVE when
+   the nozzle is cold, `[force_move]` in p3_host.cfg) and the screen shows what the encoder saw; then *Gripped* ->
+   **offset 1: P3 encoder -> extruder**.
+5. **Length extruder -> nozzle**: set it, then *Heat and extrude* heats and extrudes by itself to `cal_margin` (10)
+   mm before the point where the colour change is expected, in short moves checked on the P3 encoder. The P3 keeps
+   the buffer 30 mm below full meanwhile (`load_reserve`, both ways; only once gripped: with a free tip a refill
+   would push the tip out).
+6. **Colour changed**: the bar shows the expected point +- `cal_margin`; by hand from there (-10 / -2 / +2 / +10 /
+   +50; 3 mm (`feed_keep`) always stay in the gears), confirm when the colour changes from input A to input B at the nozzle (the joint; the screen
    shows how far it is past the P3 encoder) -> **offset 2: extruder -> nozzle**. Then the **scale**: the printer extrudes slowly (3
    mm/s, 500 ... 900 mm) while the P3 takes buffer_min references; the P3 cuts the filament off (no retraction). Offsets
    and scale are saved (Moonraker database).
+Only the two lengths (tube or hotend changed): Menu -> *Extruder calibration*, with **one filament and no
+splice**: pick the input and the tube estimate; the P3 feeds to 50 mm before the extruder; then steps 4 to 6
+as above, with the filament tip itself at the gears and at the nozzle. The result (tube: P3 encoder ->
+extruder; hotend: extruder -> nozzle) is shown next to the stored values and kept only with *Save*; the scale
+stays.
+Both calibrations end the same way: the P3 cuts off and asks to **unclamp the tube** at the P3 (screen or printer
+dialog). Confirmed, it pushes the cut piece out; the printer extrudes 5 mm (`cal_unload_extrude`), retracts the
+filament to 20 mm (`cal_unload_extra`) behind the extruder gears and switches the nozzle off. Not confirmed: no
+retraction, only the nozzle off.
+**Splice just before the extruder** : a splice pushes the string ~80 mm on. One that would
+push the free tip past the gears is held back: the P3 feeds to the extruder, the printer takes the filament
+(checked on the P3 encoder) and stands still, the P3 goes back to the cut position (stops with an
+error when the encoder shows the filament coming out of the extruder) and splices once the buffer has room.
+**Before a print** the link checks both calibrations and cancels the print with a red message if one is missing:
+a path calibration that ran to its end and was applied, and link lengths measured since then. Applying another
+path calibration gives the P3 a new `path_cal_id` ([p3_inputs], SAVE_CONFIG); the link then drops its stored
+lengths (the scale stays as the start value). Files without `SPLICER_PRINT_START` are not checked.
 From the printer console instead: `SPLICER_CALIBRATE A=1 B=2 [TEMP=210]` (cold nozzle without TEMP: a Mainsail
 prompt asks for the temperature), `SPLICER_PUSH LENGTH=` (negative: back), `SPLICER_FEED LENGTH=` (negative:
 back), `SPLICER_COLOR_SEEN`.
@@ -178,8 +200,8 @@ back), `SPLICER_COLOR_SEEN`.
 ### Buffer while printing
 - **Never full.** The P3 refills up to `full_margin` (10 mm) below the buffer_max sensor, the last 30 mm
   slowly (the drive runs on about 0.7 s past the sensor). Before a cut it waits until the splice's push
-  (align + post-splice moves, about 75 mm into the buffer) fits under that level: the printer slows down then
-  but is never paused (it has to use filament for the room); during the splice the host may pause it. The
+  (align + post-splice moves, about 75 mm into the buffer) fits under that level: the printer goes on at full speed then
+  and is never paused (it has to use filament for the room); during the splice the host may pause it. The
   level estimate is reset by the sensors (buffer_max pressed: at least 114 mm).
 - Costs throughput: through a splice the printer has about 100 mm (before: up to about 190 mm, overfilling the
   buffer by up to 40 mm when the printer stood). Sim print at 45 mm/s with short segments: 16 pauses instead
@@ -190,8 +212,8 @@ back), `SPLICER_COLOR_SEEN`.
   the buffer has room; after the print it is idle and the rest is pulled out at the printer. How far past the
   plan: with a calibration the host sends `END_OUT` = gears → nozzle (path − to_extruder) + `end_margin` (50 mm),
   so the extruder still grips the tail when the print ends (a direct drive with 143 mm gears → nozzle lost the
-  last ~40 mm with the P3's fixed 100 mm); without one the P3's own `end_out` (100 mm). After a calibration (no last cut, the scale step runs past its plan) the printer purges 160 mm
-  slowly while the P3 cuts and pushes the piece out. After a cancel `SPLICER_UNLOAD` cuts at once
+  last ~40 mm with the P3's fixed 100 mm); without one the P3's own `end_out` (100 mm). A calibration has no last cut (the scale
+  step runs past its plan): the P3 cuts after it, see there. After a cancel `SPLICER_UNLOAD` cuts at once
   (`JOB_CUTOFF`); with the printer standing the piece stays in the P3's drive and follows when the rest is
   pulled out at the printer (the input is then parked by the next job's homing).
 
@@ -250,6 +272,17 @@ git clone https://github.com/XylenC4/klipper_p3_link.git ~/klipper_p3_link
 ~/klipper_p3_link/tools/install.sh
 ```
 
+Updates with Moonraker (the component needs a Moonraker restart, the macros a Klipper restart):
+
+```ini
+[update_manager klipper_p3_link]
+type: git_repo
+path: ~/klipper_p3_link
+origin: https://github.com/XylenC4/klipper_p3_link.git
+primary_branch: main
+managed_services: moonraker klipper
+```
+
 After an update of the component: `sudo systemctl restart moonraker`. A restart from Mainsail or
 `/server/restart` only restarts Moonraker inside its running process and keeps the Python code it loaded
 before, so the new code would not run.
@@ -263,7 +296,6 @@ port: 80                # the P3's Moonraker (80 behind nginx, 7125 direct)
 #tool_map: 0:1, 1:2     # tool -> P3 input (default T<n> -> input n+1)
 #splice_offset: 0       # mm: joint later (+) / earlier (-) than the tool change
 #end_margin: 50         # mm the tail is still in the extruder gears when the print ends
-#auto_load: 1           # once calibrated: load to the nozzle and start the print by itself (0: manual load)
 #hot_margin: 5          # C: extruder moves wait until the nozzle is this close to its target
 ```
 
@@ -271,22 +303,52 @@ printer.cfg: `[include p3_host.cfg]`. Slicer: `SPLICER_PRINT_START` anywhere in 
 extrusion; if the nozzle is not hot when the P3 is ready to load, the printer and the P3 screen ask to heat it), `SPLICER_PRINT_END` in the end G-code before the heaters go off; keep the tool changes `T<n>`.
 Nozzle temperature: every extruder move of the link waits until the nozzle is within `hot_margin` of its
 target, and nothing is extruded with a target below the printer's `min_extrude_temp` (`SPLICER_PRINT_START`
-refuses then: heat in the start G-code before it; a load waits; the wizard shows why). Auto mode: with
-`auto_load: 1` and a calibration done once, the printer loads by itself and the print starts by itself;
-otherwise the load is manual (P3 screen wizard or `SPLICER_FEED`, then *Loaded* / `SPLICER_LOADED`).
+refuses then: heat in the start G-code before it; a load waits; the wizard shows why).
+**Loading is always automatic** (a print needs both calibrations, so the lengths are known): the P3 stops the tip
+10 mm before the extruder gears (`load_before_gears`); once the nozzle is hot the extruder turns and the P3 pushes,
+both at 2 mm/s (`grab_speed`); the extruder goes on for 10 mm (`grab_check`) after the P3's push and the P3 encoder
+has to show at least half of it. If not, twice more, then Mainsail and the P3 screen ask: *Try again*
+(`SPLICER_LOAD_RETRY`) or cancel. Then the printer pulls the filament to the nozzle and the print starts.
 First start: `SPLICER_CALIBRATE A=1 B=2` (see 7; with a cold nozzle Mainsail asks for a temperature (PLA /
 PETG / ABS, `variable_temps`) or give `TEMP=210`: it heats while the P3 prepares; room for 300–900 mm of purged filament). The
 calibration (offsets, scale) is kept in Moonraker's database (namespace `p3_link`).
+
+### Purge tower: constant speed and own temperature (optional)
+
+`tools/install.sh` also links the Klipper module `p3_tower`. Switch it on in `printer.cfg`, then restart Klipper:
+
+```ini
+[p3_tower]
+#enabled: True
+speed: 140              # mm/s of every extruding tower move (0: the slicer's speeds)
+temperature: 220        # C while a colour change purges (0: the print temperature)
+#first_layer_speed: 0   # mm/s on the first layer (0: the slicer's speeds, it has to stick)
+#heat_lead: 17          # s before the purge the heating starts
+#cool_lead: 10          # s before the end of the purge it goes back to the print temperature
+```
+
+- At `SPLICER_PRINT_START` the link reads the tower's places from the print file (`;TYPE:Wipe tower`) and sends them
+  to Klipper as byte ranges of the file; the file itself is not changed. The console shows the speed, the flow it
+  means, and the number of hotter colour changes.
+- Amounts and path stay the slicer's, so the splice plan does not change. Travels and the part keep their speeds.
+- `M220` still scales the tower, so the link can slow it down while the P3 splices.
+- Heating and cooling run while printing, without a wait: the last lines before the purge are a little hotter. The
+  nozzle goes back to the temperature the file or the user has set.
 
 ## Simulation and tests
 
 ```bash
 python3 tests/test_planner.py
 python3 tests/test_core.py
+python3 tests/test_tower.py
 python3 tests/test_component.py                      # needs tornado
-P3_EXTRAS=~/klipper_p3_CM3/klippy/extras python3 -P sim/sim_e2e.py
-P3_EXTRAS=~/klipper_p3_CM3/klippy/extras python3 -P sim/sim_file.py print.gcode --splice-offset 30
+python3 -P sim/sim_e2e.py
+python3 -P sim/sim_file.py print.gcode --splice-offset 30
 ```
+
+Run from the repository's top folder. The simulation uses the P3 modules (`klippy/extras`) of a
+[klipper_p3_CM3](https://github.com/XylenC4/klipper_p3_CM3) checkout next to this one (`../klipper_p3_CM3`) or in
+the home folder; `P3_EXTRAS=<dir>` points it at another copy.
 
 `sim_e2e.py` runs: the first start calibration on a printer that pulls 1 % more than its E (simulated user:
 push, feed, sees the colour change a few mm late; scale measured on buffer_min: 1.0102 for 1.0100), a print

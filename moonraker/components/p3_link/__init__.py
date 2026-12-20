@@ -60,9 +60,10 @@ class P3Link:
         self.closing = False
         self.sending = False
         self.tasks = []
+        self._printer_lock = self._printer_task = None
         self.server.register_event_handler('server:klippy_ready', self._klippy_ready)
         self.server.register_event_handler('server:status_update', self._status_update)
-        for name in ('print_start', 'tool', 'print_end', 'calibrate', 'push', 'feed', 'color_seen', 'loaded',
+        for name in ('print_start', 'tool', 'print_end', 'calibrate', 'push', 'feed', 'color_seen', 'load_retry',
                      'unload', 'status'):
             self.server.register_remote_method('p3_' + name, getattr(self, '_rm_' + name))
         self.server.register_endpoint('/server/p3/status', ['GET'], self._ep_status)
@@ -74,7 +75,7 @@ class P3Link:
         self.tasks.append(self.eventloop.create_task(self._tick_loop()))
     async def close(self):
         self.closing = True
-        for t in self.tasks:
+        for t in self.tasks + ([self._printer_task] if self._printer_task else []):
             t.cancel()
         if self.ws is not None:
             self.ws.close()
@@ -84,19 +85,24 @@ class P3Link:
             st = await self.klippy_apis.subscribe_objects(OBJECTS)
             self._status_update(st)
             cf = await self.klippy_apis.query_objects({'configfile': ['settings']})
-            ex = ((cf.get('configfile') or {}).get('settings') or {}).get('extruder') or {}
+            st = (cf.get('configfile') or {}).get('settings') or {}
+            self.pr['tower'] = st.get('p3_tower')       # purge tower speed / temperature (None: not set up)
+            ex = st.get('extruder') or {}
             if 'min_extrude_temp' in ex:
                 self.pr['min_extrude'] = float(ex['min_extrude_temp'])
         except Exception:
             logging.exception('p3_link: subscribe')
     def _status_update(self, st, *args):
-        mr = st.get('motion_report') or {}
-        if 'live_position' in mr:
-            self.pr['live_e'] = mr['live_position'][3]
-            self.core.on_live_e(time.monotonic(), self.pr['live_e'])
         th = st.get('toolhead') or {}
         if 'position' in th:
             self.pr['cmd_e'] = th['position'][3]
+        mr = st.get('motion_report') or {}
+        if 'live_position' in mr:
+            e = mr['live_position'][3]
+            # Klipper reports exactly 0 when the extruder has no recent move (homing after a long pause): not a position
+            if e != 0. or abs(self.pr.get('cmd_e', 0.)) < 1.:
+                self.pr['live_e'] = e
+                self.core.on_live_e(time.monotonic(), e)
         gm = st.get('gcode_move') or {}
         if 'speed_factor' in gm:
             self.pr['speed_factor'] = gm['speed_factor']
@@ -111,6 +117,9 @@ class P3Link:
                 logging.info('p3_link: print state %s -> %s', prev, ps['state'])
             if prev != 'cancelled' and ps['state'] == 'cancelled':
                 self.core.on_cancel()
+            if prev != 'complete' and ps['state'] == 'complete':
+                # the end G-code had no SPLICER_PRINT_END: end the P3 job now (nothing happens if it was ended)
+                self.core.on_print_end()
         if 'filename' in ps:
             self.pr['filename'] = ps['filename']
         if 'state' in ps and ps['state'] == 'printing' and prev not in ('printing', 'paused', None):
@@ -252,6 +261,11 @@ class P3Link:
             self._flush_lock = asyncio.Lock()
         async with self._flush_lock:
             await self._flush_locked()
+        if self.core.state != 'printing':
+            await self._printer_flush()
+        elif (self.core.out_printer or self.core.msgs) and (self._printer_task is None or self._printer_task.done()):
+            # while printing in the background: JOB_SYNC to the P3 goes on during a long macro
+            self._printer_task = self.eventloop.create_task(self._printer_flush())
     async def _flush_locked(self):
         c = self.core
         while c.out_p3:
@@ -263,17 +277,27 @@ class P3Link:
                 if line.startswith('JOB_START') and self.print_state in ('printing', 'paused'):
                     # the P3 does not take the print: it would wait paused for a load that never comes
                     self.tasks.append(self.eventloop.create_task(self._fail_print([self._start_refused(e)])))
-        while c.out_printer:
-            await self._gcode(c.out_printer.pop(0))
-        while c.msgs:
-            m = c.msgs.pop(0)
-            if m.startswith('!! '):
-                await self._respond_error(m[3:])
-            else:
-                await self._respond(m)
         if self.store != getattr(self, '_saved', None):
             self._saved = dict(self.store)
             self.database.insert_item(DB_NS, 'calibration', dict(self.store))
+    async def _printer_flush(self):
+        # queued printer G-code and messages, in order. Klipper answers only when the running macro has finished
+        # (minutes during a long one)
+        if self._printer_lock is None:
+            self._printer_lock = asyncio.Lock()
+        c = self.core
+        async with self._printer_lock:
+            while c.out_printer:
+                line = c.out_printer.pop(0)
+                if line.startswith('M220 ') and any(l.startswith('M220 ') for l in c.out_printer):
+                    continue                    # a newer speed waits behind it
+                await self._gcode(line)
+            while c.msgs:
+                m = c.msgs.pop(0)
+                if m.startswith('!! '):
+                    await self._respond_error(m[3:])
+                else:
+                    await self._respond(m)
     async def _respond_error(self, msg):
         # straight to the console (Mainsail shows '!! ' in red, Moonraker's gcode store keeps it): a RESPOND would
         # wait until Klipper finishes the running G-code line (minutes during an M190 / M109 wait)
@@ -301,19 +325,12 @@ class P3Link:
         if not filename:
             return
         path = self._gcode_path(filename)
-        mn = self.pr.get('min_extrude') or 170.
         def check():
-            with open(path, errors='replace') as f:
-                lines = f.read().splitlines()
-            errors = p3core._planner.verify(lines, mn)[0]
-            if not errors:
-                try:
-                    short = self.core.first_short(self.core.planner.plan(lines))
-                except Exception:
-                    short = None                # plan errors: reported at SPLICER_PRINT_START
-                if short:
-                    errors.append(short)
-            return errors
+            prep = self.core.prepare(path)      # kept for SPLICER_PRINT_START
+            if 'error' in prep:
+                return [prep['error']]
+            missing = self.core.cal_missing() if prep.get('uses_p3') else None
+            return [missing] if missing else []
         try:
             errors = await asyncio.get_running_loop().run_in_executor(None, check)
         except Exception as e:
@@ -332,9 +349,23 @@ class P3Link:
     async def _rm_print_start(self):
         # the P3 cannot take the print (file checks, plan, P3 busy): error on the console and cancel, instead of
         # the macro's pause waiting for a load that never comes
+        # the file name straight from Klipper: SPLICER_PRINT_START runs at the very start of the file, before the
+        # print_stats update with the new name has reached us (the last one may still name the previous print)
+        try:
+            q = await self.klippy_apis.query_objects({'print_stats': ['filename']})
+            fn = (q.get('print_stats') or {}).get('filename')
+            if fn:
+                self.pr['filename'] = fn
+        except Exception:
+            logging.exception('p3_link: print_stats query')
+        if not self.pr.get('filename'):
+            await self._fail_print(['P3: the printer reports no print file'], running=True)
+            return
         path = self._gcode_path(self.pr.get('filename'))
         try:
-            self.core.on_print_start(path, time.monotonic())
+            # the plan in a thread: seconds on a Pi 3, the loop keeps the websockets alive
+            prep = await asyncio.get_running_loop().run_in_executor(None, self.core.prepare, path)
+            self.core.on_print_start(path, time.monotonic(), prep)
         except Exception as e:
             await self._flush()
             # the macro pauses right after this call; the cancel runs after it (print_state may still be the
@@ -354,8 +385,8 @@ class P3Link:
         await self._run(self.core.cmd_feed, float(length))
     async def _rm_color_seen(self):
         await self._run(self.core.cmd_color_seen)
-    async def _rm_loaded(self):
-        await self._run(self.core.cmd_loaded)
+    async def _rm_load_retry(self):
+        await self._run(self.core.cmd_load_retry)
     async def _rm_unload(self):
         await self._run(self.core.cmd_unload)
     async def _rm_status(self):

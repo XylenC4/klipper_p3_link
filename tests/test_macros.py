@@ -68,7 +68,7 @@ g, c = render('SPLICER_PRINT_START', target=200.)          # heating, not there 
 assert c == [('p3_print_start', {})], c
 assert render('SPLICER_PUSH')[1] == [('p3_push', {'length': 50.0})]
 assert render('SPLICER_FEED', {'LENGTH': '5'})[1] == [('p3_feed', {'length': 5.0})]
-for n, m in (('SPLICER_COLOR_SEEN', 'p3_color_seen'), ('SPLICER_LOADED', 'p3_loaded'), ('SPLICER_UNLOAD', 'p3_unload'),
+for n, m in (('SPLICER_COLOR_SEEN', 'p3_color_seen'), ('SPLICER_LOAD_RETRY', 'p3_load_retry'), ('SPLICER_UNLOAD', 'p3_unload'),
              ('SPLICER_STATUS', 'p3_status')):
     assert render(n)[1] == [(m, {})], n
 print('  %d macros rendered' % (len(macros),))

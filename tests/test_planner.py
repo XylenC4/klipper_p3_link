@@ -3,7 +3,10 @@ import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'moonraker', 'components', 'p3_link'))
 sys.path.insert(0, os.path.join(HERE, '..', 'sim'))
-from planner import Planner, PlanError, preflight, parse_tool_map, verify
+from planner import Planner, PlanError, preflight, parse_tool_map, verify as _verify
+def verify(lines, *a, **k):
+    # the cases below are about the start: each file ends with SPLICER_PRINT_END (its absence is tested on its own)
+    return _verify(list(lines) + ['SPLICER_PRINT_END'], *a, **k)
 from gcodegen import generate
 
 def check(lines, truth, fw=False, **kw):
@@ -72,6 +75,9 @@ assert not e and len(w) == 1 and 'extrudes 15.0 mm on line 3' in w[0], (e, w)
 absret = ['M109 S210', 'M82', 'G92 E0', 'G1 E-2', 'G1 E0', 'SPLICER_PRINT_START', 'T0', 'G1 E1', 'T1', 'G1 E2']
 assert verify(absret) == ([], []), verify(absret)                  # retract + unretract is no extrusion
 print("  verify:", verify(nomark)[0][0][:60], "...")
+e, w = _verify(good)                                      # no SPLICER_PRINT_END: a warning, the print may run
+assert not e and len(w) == 1 and 'no SPLICER_PRINT_END' in w[0], (e, w)
+assert _verify(single) == ([], [])                        # one colour: no P3, nothing to end
 # MMU leftovers: the PrusaSlicer settings (named) and the retraction depth itself are refused; no purge warns
 mmu_cfg = ['; parking_pos_retraction = 92', '; cooling_tube_retraction = 91.5', '; cooling_tube_length = 5',
            '; extra_loading_move = -2', '; filament_cooling_moves = 0,0,4,0', '; retract_length_toolchange = 10,10',

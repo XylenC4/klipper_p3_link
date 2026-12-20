@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P3 splice offset calibration</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2430; --dim:#5d6778; --line:#d9dee6; --acc:#2f6fd6; --warn:#b3261e; --ok:#1e7d3a; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171c; --card:#1c2027; --ink:#e6e9ee; --dim:#9aa3b2; --line:#2d333d; --acc:#6ea0ff; --warn:#ff8a80; --ok:#7bd88f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:18px 24px 8px; }
+  h1 { margin:0 0 4px; font-size:20px; }
+  header p { margin:0; color:var(--dim); max-width:980px; }
+  main { display:grid; grid-template-columns: minmax(330px, 430px) 1fr; gap:16px; padding:12px 24px 24px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:12px; }
+  section h2 { margin:0 0 8px; font-size:14px; text-transform:uppercase; letter-spacing:.04em; color:var(--dim); }
+  .row { display:grid; grid-template-columns: 1fr 110px; align-items:center; gap:8px; margin:5px 0; }
+  .row label { color:var(--ink); }
+  .row small { display:block; color:var(--dim); font-size:12px; }
+  input[type=number], input[type=text] { width:100%; padding:4px 6px; border:1px solid var(--line); border-radius:6px; background:transparent; color:var(--ink); font:inherit; }
+  input[type=color] { width:100%; height:28px; border:1px solid var(--line); border-radius:6px; background:transparent; }
+  textarea { width:100%; min-height:150px; font:12px/1.35 ui-monospace, monospace; padding:6px; border:1px solid var(--line); border-radius:6px; background:transparent; color:var(--ink); }
+  .btns { display:flex; gap:8px; flex-wrap:wrap; }
+  button { padding:8px 14px; border-radius:8px; border:1px solid var(--acc); background:var(--acc); color:#fff; font:inherit; cursor:pointer; }
+  button.sec { background:transparent; color:var(--acc); }
+  canvas { width:100%; background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  .msgs div { margin:3px 0; }
+  .warn { color:var(--warn); }
+  .ok { color:var(--ok); }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  td, th { border-bottom:1px solid var(--line); padding:3px 6px; text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  .howto li { margin:4px 0; }
+  code { font-family:ui-monospace, monospace; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>P3 splice offset calibration</h1>
+  <p>Generates a single-layer test print: per row a pad, a straight line with a tool change in it and a pad. Each row
+  shifts its tool change by a trial offset; the scale under every line reads in mm of filament. Print it with the
+  P3 link like any other file; the row whose colour change sits on the zero mark gives the offset.</p>
+</header>
+<main>
+<div id="form">
+  <section><h2>Printer</h2>
+    <div class="row"><label>Bed size X (mm)</label><input id="bedX" type="number" value="205"></div>
+    <div class="row"><label>Bed size Y (mm)</label><input id="bedY" type="number" value="210"></div>
+    <div class="row"><label>Nozzle diameter (mm)</label><input id="nozzle" type="number" step="0.05" value="0.4"></div>
+    <div class="row"><label>Filament diameter (mm)</label><input id="filD" type="number" step="0.01" value="1.75"></div>
+    <div class="row"><label>Extrusion multiplier</label><input id="em" type="number" step="0.01" value="0.98"></div>
+    <div class="row"><label>Print speed (mm/s)<small>lines, pads and marks (single first layer); keep the filament rate below what the P3 covers while it splices (about 2 mm/s)</small></label><input id="speed" type="number" value="18"></div>
+    <div class="row"><label>Travel speed (mm/s)</label><input id="travel" type="number" value="150"></div>
+    <div class="row"><label>Retract length (mm)<small>at most 15 (the P3 link refuses deeper)</small></label><input id="retract" type="number" step="0.1" value="0.8"></div>
+    <div class="row"><label>Retract speed (mm/s)</label><input id="retractSpeed" type="number" value="35"></div>
+    <div class="row"><label>Z hop on travel (mm)</label><input id="zhop" type="number" step="0.1" value="0.4"></div>
+    <div class="row"><label>Bed temperature (°C)</label><input id="bedT" type="number" value="60"></div>
+    <div class="row"><label>Hotend temperature (°C)</label><input id="hotT" type="number" value="210"></div>
+  </section>
+  <section><h2>P3</h2>
+    <div class="row"><label>Tool A (first colour)</label><input id="toolA" type="number" min="0" max="7" value="0"></div>
+    <div class="row"><label>Tool B (second colour)</label><input id="toolB" type="number" min="0" max="7" value="1"></div>
+    <div class="row"><label>Colour A (preview)</label><input id="colA" type="color" value="#e0b000"></div>
+    <div class="row"><label>Colour B (preview)</label><input id="colB" type="color" value="#c0182c"></div>
+    <div class="row"><label>First segment (mm filament)<small>before the first change; P3 needs ≥ first_min (142)</small></label><input id="firstSeg" type="number" value="170"></div>
+    <div class="row"><label>Segment (mm filament)<small>between changes; P3 needs ≥ min_segment (80)</small></label><input id="seg" type="number" value="100"></div>
+    <div class="row"><label>Purge in the start G-code (mm filament)<small>counts towards the first segment</small></label><input id="purge" type="number" value="20"></div>
+  </section>
+  <section><h2>Test</h2>
+    <div class="row"><label>Offset start (mm filament)</label><input id="vStart" type="number" step="0.5" value="-4"></div>
+    <div class="row"><label>Offset end (mm filament)</label><input id="vEnd" type="number" step="0.5" value="4"></div>
+    <div class="row"><label>Offset step (mm filament)</label><input id="vStep" type="number" step="0.5" value="2"></div>
+    <div class="row"><label>Scale range ± (mm filament)</label><input id="range" type="number" step="0.5" value="5"></div>
+    <div class="row"><label>Long tick every (mm filament)</label><input id="major" type="number" step="0.5" value="1"></div>
+    <div class="row"><label>Short tick every (mm filament)</label><input id="minor" type="number" step="0.25" value="0.5"></div>
+    <div class="row"><label>Line length per mm filament (mm)<small>sets the test line width</small></label><input id="ratio" type="number" step="0.5" value="10"></div>
+    <div class="row"><label>Layer height (mm)</label><input id="layerH" type="number" step="0.05" value="0.3"></div>
+    <div class="row"><label>Pad line width (mm)</label><input id="padW" type="number" step="0.05" value="0.8"></div>
+    <div class="row"><label>Mark line width (mm)<small>ticks and numbers</small></label><input id="markW" type="number" step="0.05" value="0.5"></div>
+    <div class="row"><label>Row depth (mm)</label><input id="rowD" type="number" value="16"></div>
+    <div class="row"><label>Label gap (mm)<small>between pad and scale, holds the row value</small></label><input id="gap" type="number" value="14"></div>
+  </section>
+  <section><h2>Start / end G-code</h2>
+    <p style="margin:0 0 6px;color:var(--dim)">[BED_TEMP] and [HOTEND_TEMP] are replaced. Keep <code>SPLICER_PRINT_START</code> in the start
+    and <code>SPLICER_PRINT_END</code> in the end G-code.</p>
+    <textarea id="startG">SET_SKEW CLEAR=1
+SET_SKEW XY=141.76,140.66,99.57
+M140 S[BED_TEMP]
+M104 S[HOTEND_TEMP]
+SPLICER_PRINT_START
+M190 S[BED_TEMP]
+M109 S[HOTEND_TEMP]
+G21
+G90
+M107
+G28
+G92 E0
+G1 X20 Y5 Z0.4 F4000
+M83
+G1 X100 Y5 E20 F500
+G92 E0</textarea>
+    <textarea id="endG" style="min-height:90px">SPLICER_PRINT_END
+M104 S0
+M140 S0
+G28 X0
+M84
+SET_SKEW CLEAR=1</textarea>
+    <div class="row"><label>File name</label><input id="fname" type="text" value="splice_offset_test.gcode"></div>
+  </section>
+</div>
+<div>
+  <section>
+    <div class="btns">
+      <button id="dl">Download G-code</button>
+      <button id="reset" class="sec">Reset to defaults</button>
+    </div>
+    <div id="msgs" class="msgs" style="margin-top:8px"></div>
+  </section>
+  <section><h2>Mark the printed result</h2>
+    <p style="margin:0 0 8px;color:var(--dim)">With the same settings as the printed file. One stretch of the second
+    colour (tool B) between first colour → second → first is enough: mark where the second colour was <b>first</b>
+    seen (a row changing to it) and where it was <b>last</b> seen (the next row, changing back). Pick a mark, then
+    click the line in the preview. The arrows move the selected mark
+    by 0.1 mm of filament (also the arrow keys).</p>
+    <div class="btns" id="modes">
+      <button id="mFirst" class="sec">Second colour first seen</button>
+      <button id="mLast" class="sec">Second colour last seen</button>
+      <button id="nudgeL" class="sec">◀ 0.1</button>
+      <button id="nudgeR" class="sec">0.1 ▶</button>
+      <button id="clearM" class="sec">Clear marks</button>
+    </div>
+    <div class="row" style="max-width:420px"><label>Current splice_offset (mm)</label><input id="curOff" type="number" step="0.1" value="0"></div>
+    <div id="result" class="msgs"></div>
+  </section>
+  <canvas id="cv" width="1200" height="760"></canvas>
+  <section style="margin-top:12px"><h2>Rows</h2><div id="rows"></div></section>
+  <section class="howto"><h2>Reading the result</h2>
+    <ol>
+      <li>Load colour A into the input of tool A, colour B into tool B; print the file like any other through the
+      P3 link (it is checked and planned as usual).</li>
+      <li>Easiest: mark where the second colour was first and last seen in one stretch first → second → first
+      colour (above the preview); the page gives the new <code>splice_offset</code> and the blend length. Or read the
+      scale:</li>
+      <li>Every line changes colour once. Lines always run left to right; the scale under each line is in mm of
+      filament, positive to the right of the zero mark.</li>
+      <li>Find the row where the <b>new colour first appears exactly at the zero mark</b>. Its value <i>v</i> (left of
+      the line) is the correction: <code>splice_offset = current + v</code>.</li>
+      <li>Between two rows, read any row: the new colour first appears at <i>r</i> (scale) on the row with value
+      <i>v</i>: <code>splice_offset = current + v − r</code>. Rows should agree; average them.</li>
+      <li>Set <code>splice_offset</code> in <code>[p3_link]</code> of moonraker.conf, restart Moonraker, print again
+      to check: the change should then sit on zero in the row with value 0.</li>
+    </ol>
+  </section>
+</div>
+</main>
+
+<script id="gen">
+// ---- generator: pure function of the settings, returns {gcode, paths, stats, warns, rows, bounds}
+function generateTest(s) {
+  const warns = [];
+  const A_fil = Math.PI * s.filD * s.filD / 4;
+  const h = s.layerH;
+  const cross = w => (w > h ? (w - h) * h + Math.PI * h * h / 4 : Math.PI * w * w / 4);
+  const ePerMm = w => cross(w) * s.em / A_fil;
+  // test line: L mm of line per mm of filament
+  const L = s.ratio;
+  const lineCross = A_fil / (L * s.em);
+  const lineW = (lineCross - Math.PI * h * h / 4) / h + h;
+  if (lineW < s.nozzle * 0.9 || lineW > s.nozzle * 2.5)
+    warns.push(`test line width ${lineW.toFixed(2)} mm is outside ${(s.nozzle * 0.9).toFixed(2)}–${(s.nozzle * 2.5).toFixed(2)} mm: change the line length per mm or the layer height`);
+  if (s.retract > 15) warns.push('retract length above 15 mm: the P3 link refuses the file');
+  const rate = Math.max(s.speed / L, s.speed * (((s.padW - h) * h + Math.PI * h * h / 4) * s.em / A_fil));
+  if (rate > 1.9) warns.push(`${rate.toFixed(2)} mm/s of filament at ${s.speed} mm/s: more than the P3 covers while it splices (about 2): the link slows the print down then; lower the print speed`);
+  if (s.toolA === s.toolB) warns.push('tool A and tool B are the same: no colour change');
+  if (s.seg < 80) warns.push('segment below 80 mm: shorter than the P3 can splice (min_segment)');
+  if (s.firstSeg < 142.2) warns.push('first segment below 142 mm: the P3 link refuses the start (first_min)');
+  // trial offsets
+  const vals = [];
+  if (s.vStep > 0 && s.vEnd >= s.vStart) {
+    for (let v = s.vStart; v <= s.vEnd + 1e-9; v += s.vStep) vals.push(Math.round(v * 1000) / 1000);
+  } else vals.push(s.vStart);
+  if (vals.length > 30) warns.push(`${vals.length} rows: limited to 30`), vals.length = 30;
+  for (const v of vals) if (Math.abs(v) > s.range) warns.push(`row value ${v} lies outside the scale (±${s.range}): its change is off the scale`);
+  // layout (bed coordinates, origin at the front left corner)
+  const half = s.range * L;                 // scale half length (mm of line)
+  const cx = s.bedX / 2;
+  const xL = cx - half - s.gap, xR = cx + half + s.gap;   // line ends = inner pad edges
+  const halfLineE = (xR - xL) / 2 * ePerMm(lineW);
+  // between two changes: the rest of one line, a right pad, a left pad and the start of the next line; a trial
+  // offset v moves a change by v mm of filament, so two neighbouring rows can shorten it by 2 max|v|
+  const vMax = Math.max(...vals.map(Math.abs));
+  const padE = Math.max(0, s.seg / 2 - halfLineE + vMax + 2);
+  // a pad stroke runs the row depth (rowD - padW) plus the step to the next one (padW)
+  const padWid = Math.max(3, Math.ceil(padE / (ePerMm(s.padW) * s.rowD))) * s.padW;
+  const rowPitch = s.rowD + 2;
+  const numH = 4;                            // number height (scale strip, row labels)
+  const y0 = 14;                             // front margin (purge line of the start G-code at Y5)
+  // the first colour needs firstSeg before the first change: a start pad across the front
+  const startNeed = Math.max(0, s.firstSeg - s.purge - padE - halfLineE + Math.max(0, -vals[0]) + 2);
+  const startW = (xR + padWid) - (xL - padWid);
+  const startD = Math.max(0, startNeed / ePerMm(s.padW) * s.padW / startW);
+  const startD2 = startD > 0 ? Math.ceil(startD / s.padW + 1) * s.padW : 0;
+  const yScale = y0 + startD2 + (startD2 ? 3 : 0);   // number strip
+  const yRows = yScale + numH + 3;
+  const bounds = { x0: xL - padWid, x1: xR + padWid, y0: y0, y1: yRows + vals.length * rowPitch };
+  if (bounds.x0 < 2 || bounds.x1 > s.bedX - 2 || bounds.y1 > s.bedY - 2)
+    warns.push(`the test (${(bounds.x1 - bounds.x0).toFixed(0)} × ${(bounds.y1 - bounds.y0).toFixed(0)} mm) does not fit the bed: fewer rows, a smaller scale range or line length per mm`);
+
+  // ---- G-code writer
+  const out = [];
+  const paths = [];                          // {x0,y0,x1,y1,w,tool,kind}
+  let x = null, y = null, z = null, E = 0, tool = s.toolA, retracted = false;
+  const tE = [];                             // [E at the change, tool]
+  const f = v => (Math.round(v * 1000) / 1000).toString();
+  const F = mms => 'F' + Math.round(mms * 60);
+  function travel(nx, ny) {
+    const d = x === null ? 1e9 : Math.hypot(nx - x, ny - y);
+    if (d < 0.01) return;
+    if (d > 6) {                             // short hops between marks: no retraction
+      if (!retracted && s.retract > 0) { out.push(`G1 E-${f(s.retract)} ${F(s.retractSpeed)}`); retracted = true; }
+      if (s.zhop > 0) out.push(`G1 Z${f(h + s.zhop)} F1200`);
+      out.push(`G0 X${f(nx)} Y${f(ny)} ${F(s.travel)}`);
+      if (s.zhop > 0) out.push(`G1 Z${f(h)} F1200`);
+    } else out.push(`G0 X${f(nx)} Y${f(ny)} ${F(s.travel)}`);
+    x = nx; y = ny;
+  }
+  function extrude(nx, ny, w, kind) {
+    if (retracted) { out.push(`G1 E${f(s.retract)} ${F(s.retractSpeed)}`); retracted = false; }
+    const d = Math.hypot(nx - x, ny - y);
+    const e = d * ePerMm(w);
+    out.push(`G1 X${f(nx)} Y${f(ny)} E${e.toFixed(5)} ${F(s.speed)}`);
+    paths.push({ x0: x, y0: y, x1: nx, y1: ny, w, tool, kind, e0: E, e1: E + e });
+    E += e; x = nx; y = ny;
+  }
+  function change(to) {
+    out.push(`T${to} ; colour change in the line`);
+    tE.push([E, to, tool]); tool = to;
+  }
+  // serpentine fill of a rectangle with strokes along Y, from xa towards xb; ends at the last stroke's end
+  function pad(xa, xb, ya, yb, endTop, kind) {
+    const dir = xb > xa ? 1 : -1;
+    const n = Math.max(1, Math.round(Math.abs(xb - xa) / s.padW));
+    const step = Math.abs(xb - xa) / n;
+    // choose the start side so the last stroke ends at the top (endTop) or bottom
+    let up = (n % 2 === 1) ? endTop : !endTop;
+    for (let i = 0; i < n; i++) {
+      const xs = xa + dir * (i + 0.5) * step;
+      const ys = up ? ya + s.padW / 2 : yb - s.padW / 2, ye = up ? yb - s.padW / 2 : ya + s.padW / 2;
+      if (i === 0) travel(xs, ys); else extrude(xs, ys, s.padW, kind);
+      extrude(xs, ye, s.padW, kind);
+      up = !up;
+    }
+  }
+  // 7-segment strokes for numbers: segments in a 0..1 x 0..2 box
+  const SEG = { a: [[0, 2], [1, 2]], b: [[1, 2], [1, 1]], c: [[1, 1], [1, 0]], d: [[1, 0], [0, 0]], e: [[0, 0], [0, 1]], f: [[0, 1], [0, 2]], g: [[0, 1], [1, 1]] };
+  const DIG = { '0': 'abcdef', '1': 'bc', '2': 'abged', '3': 'abgcd', '4': 'fgbc', '5': 'afgcd', '6': 'afgedc', '7': 'abc', '8': 'abcdefg', '9': 'abcdfg', '-': 'g' };
+  function text(str, xc, ytop, hgt, align) {
+    const cw = hgt * 0.5, sp = hgt * 0.32, sc = hgt / 2;
+    const widths = [...str].map(ch => ch === '.' ? sp * 0.6 : (ch === '+' ? cw : cw) + sp);
+    const total = widths.reduce((a, b) => a + b, 0) - sp;
+    let xs = align === 'left' ? xc : xc - total / 2;
+    const yb = ytop - hgt;
+    for (const ch of str) {
+      if (ch === '.') { travel(xs, yb); extrude(xs, yb + s.markW * 0.6, s.markW, 'mark'); xs += sp * 0.6; continue; }
+      if (ch === '+') {
+        travel(xs, yb + sc); extrude(xs + cw, yb + sc, s.markW, 'mark');
+        travel(xs + cw / 2, yb + sc - cw / 2); extrude(xs + cw / 2, yb + sc + cw / 2, s.markW, 'mark');
+        xs += cw + sp; continue;
+      }
+      for (const k of DIG[ch] || '') {
+        const [[ax, ay], [bx, by]] = SEG[k];
+        const p = [xs + ax * cw, yb + ay * sc], q = [xs + bx * cw, yb + by * sc];
+        // start at the nearer end
+        if (x !== null && Math.hypot(q[0] - x, q[1] - y) < Math.hypot(p[0] - x, p[1] - y)) { travel(q[0], q[1]); extrude(p[0], p[1], s.markW, 'mark'); }
+        else { travel(p[0], p[1]); extrude(q[0], q[1], s.markW, 'mark'); }
+      }
+      xs += cw + sp;
+    }
+  }
+  const fmtV = v => (v > 0 ? '+' : '') + (Number.isInteger(v) ? String(v) : String(Math.round(v * 100) / 100));
+
+  // ---- header and start
+  const startG = s.startG.replace(/\[BED_TEMP\]/g, s.bedT).replace(/\[HOTEND_TEMP\]/g, s.hotT);
+  out.push('; P3 splice offset calibration (single layer, straight lines)');
+  out.push(`; rows (trial offsets, mm filament): ${vals.map(fmtV).join(' ')}`);
+  out.push(`; scale: ${L} mm of line per mm of filament, test line width ${lineW.toFixed(3)} mm, layer ${h} mm`);
+  out.push(`; reading: splice_offset = current + row value - scale reading (where the new colour first appears)`);
+  out.push(startG);
+  out.push('G90');
+  out.push('M83 ; relative E (after G90: some G-code readers reset E with G90)');
+  out.push(`T${s.toolA}`);
+  out.push(`G1 Z${f(h)} F1200`);
+  // start pad (colour A)
+  if (startD2 > 0) {
+    out.push('; start pad: first segment');
+    pad(xL - padWid, xR + padWid, y0, y0 + startD2, true, 'pad');
+  }
+  // rows
+  const rowInfo = [];
+  let cur = s.toolA;
+  vals.forEach((v, k) => {
+    const yb = yRows + k * rowPitch, yt = yb + s.rowD;
+    const yLine = yt - lineW / 2;
+    out.push(`; row ${k + 1}: trial offset ${fmtV(v)} mm`);
+    pad(xL - padWid, xL, yb, yt, true, 'pad');          // ends at the top inner edge
+    travel(xL, yLine);
+    const next = cur === s.toolA ? s.toolB : s.toolA;
+    const xT = cx + v * L;                               // emulates splice_offset + v
+    extrude(Math.min(Math.max(xT, xL + 0.5), xR - 0.5), yLine, lineW, 'line');
+    change(next);
+    extrude(xR, yLine, lineW, 'line');
+    pad(xR, xR + padWid, yb, yt, true, 'pad');
+    rowInfo.push({ v, from: cur, to: next, yLine });
+    cur = next;
+  });
+  // marks: ticks under every line, the row value left of it, the scale numbers in the front strip
+  out.push('; marks');
+  const nMinor = Math.round(s.range / s.minor);
+  rowInfo.forEach((r) => {
+    const yTop = r.yLine - lineW / 2 - 0.8;
+    let flip = false;
+    for (let i = -nMinor; i <= nMinor; i++) {
+      const t = i * s.minor, xt = cx + t * L;
+      const isZero = Math.abs(t) < 1e-9, isMajor = Math.abs(t / s.major - Math.round(t / s.major)) < 1e-6;
+      const len = isZero ? 5 : isMajor ? 3 : 1.5;
+      if (flip) { travel(xt, yTop - len); extrude(xt, yTop, isZero ? s.markW * 1.6 : s.markW, 'mark'); }
+      else { travel(xt, yTop); extrude(xt, yTop - len, isZero ? s.markW * 1.6 : s.markW, 'mark'); }
+      flip = !flip;
+    }
+    text(fmtV(r.v), xL + 1.2, yTop - 0.5, numH, 'left');
+  });
+  for (let i = -Math.round(s.range / s.major); i <= Math.round(s.range / s.major); i++) {
+    const t = i * s.major;
+    text(fmtV(Math.round(t * 1000) / 1000), cx + t * L, yScale + numH, numH, 'center');
+  }
+  if (!retracted && s.retract > 0) out.push(`G1 E-${f(s.retract)} ${F(s.retractSpeed)}`);
+  out.push(`G1 Z${f(h + 5)} F1200`);
+  out.push(s.endG);
+  // segment lengths in filament (what the P3 splices)
+  const segs = [];
+  let prev = -s.purge;
+  for (const [e] of tE) { segs.push(e - prev); prev = e; }
+  segs.push(E - prev);
+  if (segs.length > 1 && segs[0] < s.firstSeg - 1) warns.push(`first segment ${segs[0].toFixed(0)} mm < ${s.firstSeg}`);
+  segs.slice(1, -1).forEach((g, i) => { if (g < s.seg - 1) warns.push(`segment ${i + 2}: ${g.toFixed(0)} mm < ${s.seg}`); });
+  const changes = tE.map(([e, to, from], i) => ({ e, to, from, row: i, v: rowInfo[i] ? rowInfo[i].v : 0 }));
+  return { gcode: out.join('\n') + '\n', paths, warns, rows: rowInfo, segs, bounds, lineW, totalE: E, padWid, changes, A_fil };
+}
+</script>
+
+<script>
+const IDS = ['curOff','bedX','bedY','nozzle','filD','em','speed','travel','retract','retractSpeed','zhop','bedT','hotT','toolA','toolB',
+  'colA','colB','firstSeg','seg','purge','vStart','vEnd','vStep','range','major','minor','ratio','layerH','padW','markW','rowD','gap',
+  'startG','endG','fname'];
+const TEXT = new Set(['colA','colB','startG','endG','fname']);
+const KEY = 'p3-splice-offset-tool';
+const defaults = {};
+IDS.forEach(id => defaults[id] = document.getElementById(id).value);
+function settings() {
+  const s = {};
+  IDS.forEach(id => { const v = document.getElementById(id).value; s[id] = TEXT.has(id) ? v : parseFloat(v); });
+  s.toolA = Math.round(s.toolA); s.toolB = Math.round(s.toolB);
+  return s;
+}
+function load() {
+  try { const v = JSON.parse(localStorage.getItem(KEY) || '{}'); IDS.forEach(id => { if (v[id] !== undefined) document.getElementById(id).value = v[id]; }); } catch (e) {}
+}
+function save() {
+  try { const v = {}; IDS.forEach(id => v[id] = document.getElementById(id).value); localStorage.setItem(KEY, JSON.stringify(v)); } catch (e) {}
+}
+var last = null;
+var marks = { first: null, last: null };       // {e}: filament position along the printed path
+let mode = 'first';
+const MKEY = KEY + '-marks';
+try { const m = JSON.parse(localStorage.getItem(MKEY) || '{}'); marks.first = m.first || null; marks.last = m.last || null; } catch (e) {}
+function saveMarks() { try { localStorage.setItem(MKEY, JSON.stringify(marks)); } catch (e) {} }
+function setMode(m) {
+  mode = m;
+  document.getElementById('mFirst').className = m === 'first' ? '' : 'sec';
+  document.getElementById('mLast').className = m === 'last' ? '' : 'sec';
+}
+function pointAt(e) {
+  // the printed point at filament position e (an extrusion move covering it)
+  for (const p of last.paths) {
+    if (e >= p.e0 && e <= p.e1 && p.e1 > p.e0) {
+      const t = (e - p.e0) / (p.e1 - p.e0);
+      return { x: p.x0 + t * (p.x1 - p.x0), y: p.y0 + t * (p.y1 - p.y0), p };
+    }
+  }
+  return null;
+}
+function nearestE(mx, my) {
+  // the extrusion nearest to a bed point (test lines first, they are what is read), within 4 mm
+  let best = null;
+  for (const p of last.paths) {
+    const dx = p.x1 - p.x0, dy = p.y1 - p.y0, L2 = dx * dx + dy * dy;
+    const t = L2 > 0 ? Math.max(0, Math.min(1, ((mx - p.x0) * dx + (my - p.y0) * dy) / L2)) : 0;
+    const d = Math.hypot(mx - (p.x0 + t * dx), my - (p.y0 + t * dy)) - (p.kind === 'line' ? 1.5 : 0);
+    if (d < 4 && (!best || d < best.d)) best = { d, e: p.e0 + t * (p.e1 - p.e0) };
+  }
+  return best ? best.e : null;
+}
+function changeOf(e, which) {
+  // the colour change a mark belongs to: the nearest change to the second colour ('first') or back from it ('last')
+  const B = settings().toolB;
+  const cs = last.changes.filter(c => which === 'first' ? c.to === B : c.from === B);
+  const pool = cs.length ? cs : last.changes;
+  return pool.reduce((a, b) => Math.abs(b.e - e) < Math.abs(a.e - e) ? b : a);
+}
+function blendRanges() {
+  // where the second colour was seen: from the first mark to the last one along the printed path
+  const f = marks.first, l = marks.last;
+  return f && l && l.e > f.e ? [[f.e, l.e]] : [];
+}
+function result() {
+  const out = document.getElementById('result');
+  const f = marks.first, l = marks.last, r = last;
+  if (!f && !l) { out.innerHTML = '<div style="color:var(--dim)">No marks yet.</div>'; return; }
+  const cur = parseFloat(document.getElementById('curOff').value) || 0;
+  const fmt = v => (v > 0 ? '+' : '') + v.toFixed(1);
+  const desc = c => `row ${c.row + 1}, T${c.from} → T${c.to}, trial offset ${fmt(c.v)}`;
+  const lines = [];
+  let dF = null, dL = null, cF = null, cL = null;
+  if (f) {
+    cF = changeOf(f.e, 'first'); dF = f.e - cF.e;
+    lines.push(`Second colour first seen <b>${fmt(dF)} mm</b> of filament ${dF >= 0 ? 'after' : 'before'} the change to it (${desc(cF)}).`);
+    lines.push(`<span class="ok"><b>splice_offset = ${fmt(cur - dF)}</b></span> (current ${fmt(cur)} − ${fmt(dF)}): the colour then changes where the file changes the tool.`);
+  }
+  if (l) {
+    cL = changeOf(l.e, 'last'); dL = l.e - cL.e;
+    lines.push(`Second colour last seen ${fmt(dL)} mm ${dL >= 0 ? 'after' : 'before'} the change back to the first colour (${desc(cL)}).`);
+  }
+  if (f && l) {
+    const seen = l.e - f.e, planned = cL.e - cF.e, blend = dL - dF;
+    if (cL.row !== cF.row + 1)
+      lines.push(`<span class="warn">⚠ the marks are not on one stretch of the second colour (rows ${cF.row + 1} and ${cL.row + 1}; the change back follows in row ${cF.row + 2})</span>`);
+    lines.push(`Second colour seen over ${seen.toFixed(1)} mm of filament, planned ${planned.toFixed(1)} mm.`);
+    if (blend < 0) lines.push('<span class="warn">⚠ it is last seen earlier than it first appeared relative to its changes: swap the marks?</span>');
+    else lines.push(`The ${blend.toFixed(1)} mm more (${(blend * r.A_fil).toFixed(0)} mm³) is the blend after the change back: the purge on the wipe tower needs at least this (PrusaSlicer purging volume).`);
+  }
+  out.innerHTML = lines.map(t => `<div>${t}</div>`).join('');
+}
+var view = null;                                 // canvas mapping of the last draw
+function update() {
+  const s = settings();
+  save();
+  last = generateTest(s);
+  const r = last;
+  const m = document.getElementById('msgs');
+  const info = `Test line width ${r.lineW.toFixed(2)} mm, pads ${r.padWid.toFixed(1)} mm wide, size ${(r.bounds.x1 - r.bounds.x0).toFixed(0)} × ${(r.bounds.y1 - r.bounds.y0).toFixed(0)} mm, ${r.totalE.toFixed(0)} mm filament, ${r.rows.length} colour changes.`;
+  m.innerHTML = `<div class="ok">${info}</div>` + r.warns.map(w => `<div class="warn">⚠ ${w}</div>`).join('');
+  document.getElementById('rows').innerHTML = '<table><tr><th>Row</th><th>trial offset</th><th>colour</th><th>segment before (mm)</th></tr>' +
+    r.rows.map((row, i) => `<tr><td>${i + 1}</td><td>${row.v > 0 ? '+' : ''}${row.v}</td><td>T${row.from} → T${row.to}</td><td>${r.segs[i].toFixed(0)}</td></tr>`).join('') +
+    `<tr><td>end</td><td></td><td></td><td>${r.segs[r.segs.length - 1].toFixed(0)}</td></tr></table>`;
+  draw(s, r);
+  result();
+}
+function draw(s, r) {
+  const cv = document.getElementById('cv'), g = cv.getContext('2d');
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  // zoomed to the test (front at the bottom), 5 mm around it
+  const W = cv.width, pad = 30, b = r.bounds, m = 5;
+  const bw = b.x1 - b.x0 + 2 * m, bh = b.y1 - b.y0 + 2 * m;
+  const sc = (W - 2 * pad) / bw;
+  cv.height = Math.round(bh * sc + 2 * pad);
+  const H = cv.height;
+  const X = v => pad + (v - b.x0 + m) * sc, Y = v => H - pad - (v - b.y0 + m) * sc;
+  view = { sc, pad, H, b, m };
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = dark ? '#23282f' : '#eceff3';
+  g.fillRect(pad, pad, bw * sc, bh * sc);
+  g.lineCap = 'butt';
+  for (const p of r.paths) {
+    g.strokeStyle = p.tool === s.toolA ? s.colA : s.colB;
+    g.lineWidth = Math.max(1, p.w * sc);
+    g.beginPath(); g.moveTo(X(p.x0), Y(p.y0)); g.lineTo(X(p.x1), Y(p.y1)); g.stroke();
+  }
+  // the marked blend: the part of the path between the two marks, hatched
+  for (const [ra, rz] of blendRanges()) {
+    g.strokeStyle = dark ? 'rgba(255,255,255,.75)' : 'rgba(0,0,0,.55)';
+    g.setLineDash([4, 3]);
+    for (const p of r.paths) {
+      const a = Math.max(p.e0, ra), z = Math.min(p.e1, rz);
+      if (z <= a || p.e1 <= p.e0) continue;
+      const ta = (a - p.e0) / (p.e1 - p.e0), tz = (z - p.e0) / (p.e1 - p.e0);
+      const pa = { x: p.x0 + ta * (p.x1 - p.x0), y: p.y0 + ta * (p.y1 - p.y0) };
+      const pz = { x: p.x0 + tz * (p.x1 - p.x0), y: p.y0 + tz * (p.y1 - p.y0) };
+      g.lineWidth = Math.max(1, p.w * sc * 0.5);
+      g.beginPath(); g.moveTo(X(pa.x), Y(pa.y)); g.lineTo(X(pz.x), Y(pz.y)); g.stroke();
+    }
+    g.setLineDash([]);
+  }
+  for (const [k, lab] of [['first', 'first'], ['last', 'last']]) {
+    const mk = marks[k];
+    const pt = mk && pointAt(mk.e);
+    if (!pt) continue;
+    g.fillStyle = dark ? '#fff' : '#111';
+    g.beginPath(); g.moveTo(X(pt.x), Y(pt.y) - 4); g.lineTo(X(pt.x) - 7, Y(pt.y) - 18); g.lineTo(X(pt.x) + 7, Y(pt.y) - 18); g.fill();
+    g.font = 'bold 13px system-ui'; g.textAlign = 'center';
+    g.fillText(lab, X(pt.x), Y(pt.y) - 22);
+    g.textAlign = 'start';
+  }
+  g.fillStyle = dark ? '#9aa3b2' : '#5d6778'; g.font = '13px system-ui';
+  g.fillText('front at the bottom; colours as planned (the colour change at the planned point)', pad, 20);
+}
+document.getElementById('cv').addEventListener('click', ev => {
+  if (!view || !last) return;
+  const cv = ev.currentTarget, rc = cv.getBoundingClientRect();
+  const px = (ev.clientX - rc.left) * cv.width / rc.width, py = (ev.clientY - rc.top) * cv.height / rc.height;
+  const bx = (px - view.pad) / view.sc + view.b.x0 - view.m, by = (view.H - view.pad - py) / view.sc + view.b.y0 - view.m;
+  const e = nearestE(bx, by);
+  if (e === null) return;
+  marks[mode] = { e };
+  saveMarks();
+  if (mode === 'first' && !marks.last) setMode('last');
+  draw(settings(), last); result();
+});
+function nudge(d) {
+  const mk = marks[mode];
+  if (!mk) return;
+  const e = Math.max(0, Math.min(last.totalE, mk.e + d));
+  if (!pointAt(e)) return;
+  mk.e = e; saveMarks(); draw(settings(), last); result();
+}
+document.getElementById('mFirst').addEventListener('click', () => setMode('first'));
+document.getElementById('mLast').addEventListener('click', () => setMode('last'));
+document.getElementById('nudgeL').addEventListener('click', () => nudge(-0.1));
+document.getElementById('nudgeR').addEventListener('click', () => nudge(0.1));
+document.getElementById('clearM').addEventListener('click', () => { marks.first = marks.last = null; saveMarks(); setMode('first'); draw(settings(), last); result(); });
+document.addEventListener('keydown', ev => {
+  if (ev.target.closest && ev.target.closest('input, textarea')) return;
+  if (ev.key === 'ArrowLeft') { nudge(-0.1); ev.preventDefault(); }
+  if (ev.key === 'ArrowRight') { nudge(0.1); ev.preventDefault(); }
+});
+document.getElementById('form').addEventListener('input', update);
+document.getElementById('curOff').addEventListener('input', () => { save(); result(); });
+document.getElementById('dl').addEventListener('click', () => {
+  update();
+  const blob = new Blob([last.gcode], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = document.getElementById('fname').value || 'splice_offset_test.gcode';
+  document.body.appendChild(a); a.click(); a.remove();
+});
+document.getElementById('reset').addEventListener('click', () => {
+  IDS.forEach(id => document.getElementById(id).value = defaults[id]); update();
+});
+load(); setMode('first'); update();
+</script>
+</body>
+</html>

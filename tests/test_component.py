@@ -9,7 +9,7 @@ import p3_link
 from gcodegen import generate
 
 class FakeP3(tornado.websocket.WebSocketHandler):
-    scripts = []; conns = []; refuse = None; status = {'state': 'idle', 'capabilities': {'max_rate': 2.2, 'min_segment': 80.}}
+    scripts = []; conns = []; refuse = None; status = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'max_rate': 2.2, 'min_segment': 80.}}
     def open(self): FakeP3.conns.append(self)
     def on_close(self):
         if self in FakeP3.conns: FakeP3.conns.remove(self)
@@ -37,12 +37,18 @@ class FakeP3(tornado.websocket.WebSocketHandler):
 class Loop:
     def create_task(self, c): return asyncio.ensure_future(c)
 class Klippy:
-    def __init__(s): s.gcode = []
+    def __init__(s): s.gcode = []; s.file = None          # file: print_stats.filename on a query
     async def subscribe_objects(s, o): return {'print_stats': {'state': 'printing', 'filename': 'a.gcode'},
                                                'toolhead': {'position': [0, 0, 0, 10.]}, 'motion_report': {'live_position': [0, 0, 0, 10.]},
                                                'extruder': {'temperature': 205.3, 'target': 210., 'can_extrude': True}}
-    async def query_objects(s, o): return {'configfile': {'settings': {'extruder': {'min_extrude_temp': 180.}}}}
-    async def run_gcode(s, g): s.gcode.append(g)
+    async def query_objects(s, o):
+        if 'print_stats' in o:
+            return {'print_stats': {'filename': s.file}} if s.file else {}
+        return {'configfile': {'settings': {'extruder': {'min_extrude_temp': 180.}}}}
+    gate = None                                           # an Event: Klipper is busy with a long macro until it is set
+    async def run_gcode(s, g):
+        if s.gate is not None: await s.gate.wait()
+        s.gcode.append(g)
 class DB:
     def __init__(s): s.items = {}
     def register_local_namespace(s, n): pass
@@ -81,19 +87,23 @@ async def main():
     lines, truth = generate([[0], [0, 1], [1]], layers=10)
     open(os.path.join(gdir, 'a.gcode'), 'w').write('\n'.join(lines))
     server = Server(gdir)
-    server.db.items[('p3_link', 'calibration')] = {'path': 1450., 'to_extruder': 1350.}
+    server.db.items[('p3_link', 'calibration')] = {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}
     comp = p3_link.load_component(Cfg(server, {'host': 'localhost', 'port': port, 'reconnect_delay': 0.3}))
     await comp.component_init()
     await server.h['server:klippy_ready']()
     await wait(lambda: comp.ws is not None and FakeP3.conns)
     assert comp.core.calibrated()
     assert not any('SPLICER_PRINT_END' in g for g in server.k.gcode), server.k.gcode   # no end retraction
-    # print start: plan + JOB_START with LOAD_OUT from the stored calibration
+    # print start: plan + JOB_START with LOAD_OUT from the stored calibration. The status update still names the
+    # previous print (or nothing after a restart): the file name comes from a query to Klipper
+    comp.pr['filename'] = 'old.gcode'; server.k.file = 'a.gcode'
     await server.rm['p3_print_start']()
+    assert comp.pr['filename'] == 'a.gcode', comp.pr['filename']
+    server.k.file = None
     await wait(lambda: any(s.startswith('JOB_START') for s in FakeP3.scripts))
     assert any(s.startswith('JOB_ADD_SEGMENTS') for s in FakeP3.scripts)
     js = [s for s in FakeP3.scripts if s.startswith('JOB_START')][0]
-    assert 'LOAD_OUT=1353.0' in js and 'NAME=a.gcode' in js and 'MATERIALS=' in js, js
+    assert 'LOAD_OUT=1340.0' in js and 'NAME=a.gcode' in js and 'MATERIALS=' in js, js
     assert 'END_OUT=150.0' in js, js                # gears->nozzle 1450 - 1350 + end_margin 50
     print('  print start ->', js)
     # the P3 waits for loading: the printer gets the load moves (relative, state saved)
@@ -108,6 +118,9 @@ async def main():
     comp._status_update({'motion_report': {'live_position': [0., 0., 0., 12.5]}})
     assert comp.core.hist and comp.core.hist[-1][1] == 12.5
     print('  clock offset %.4f s (round trip %.1f ms)' % (off, 1000 * rtt))
+    # no recent extruder move: Klipper reports live E 0, the link keeps the last position
+    comp._status_update({'toolhead': {'position': [0., 0., 0., 12.5]}, 'motion_report': {'live_position': [0., 0., 0., 0.]}})
+    assert comp.pr['live_e'] == 12.5 and comp.core.hist[-1][1] == 12.5, comp.pr['live_e']
     # nozzle data for the temperature checks
     assert comp.pr.get('min_extrude') == 180. and comp.pr.get('target') == 210. and comp.pr.get('temp') == 205.3, comp.pr
     # a refused P3 command shows up as a message on the printer
@@ -127,12 +140,26 @@ async def main():
     # the P3's Klipper restarts: the link drops its status and subscribes again for the full one
     for c in FakeP3.conns:
         c.write_message(json.dumps({'jsonrpc': '2.0', 'method': 'notify_klippy_disconnected'}))
-    await wait(lambda: comp.p3_status == {})
     FakeP3.status['capabilities'] = dict(FakeP3.status['capabilities'], first_min=142.2)
     for c in FakeP3.conns:
         c.write_message(json.dumps({'jsonrpc': '2.0', 'method': 'notify_klippy_ready'}))
     await wait(lambda: (comp.p3_status.get('capabilities') or {}).get('first_min') == 142.2)
     print('  P3 Klipper restart -> full status again')
+    # a long macro holds the printer's answers back: JOB_SYNC to the P3 goes on, the queued
+    # commands follow in order, only the newest of several speeds
+    comp.core.state, comp.core.e0 = 'printing', 0.
+    server.k.gcode.clear(); server.k.gate = asyncio.Event()
+    comp.core.out_printer += ['M117 first', 'M220 S50', 'M220 S70', 'M117 last']
+    await asyncio.sleep(0.6)
+    n = len([s for s in FakeP3.scripts if s.startswith('JOB_SYNC')])
+    await wait(lambda: len([s for s in FakeP3.scripts if s.startswith('JOB_SYNC')]) >= n + 3)
+    assert server.k.gcode == [], server.k.gcode
+    server.k.gate.set()
+    await wait(lambda: 'M117 last' in server.k.gcode)
+    server.k.gate = None
+    got = [g for g in server.k.gcode if g.startswith('M117')]
+    assert got == ['M117 first', 'M117 last'] and 'M220 S50' not in server.k.gcode, server.k.gcode
+    print('  printer busy with a long macro -> JOB_SYNC goes on')
     # cancel on the printer -> JOB_END
     comp._status_update({'print_stats': {'state': 'cancelled'}})
     await comp._flush()
@@ -150,11 +177,21 @@ async def main():
     # the same from the macro (a print that got past the first check): error + cancel instead of a pause
     server.k.gcode.clear(); server.console.clear()
     comp.core.state = 'idle'
-    comp.core.p3 = {'state': 'idle', 'capabilities': {'first_min': 142.2}}
+    comp.core.p3 = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'first_min': 142.2}}
     comp.print_state = 'cancelled'      # print_stats not updated yet (the macro runs right at the start)
     await server.rm['p3_print_start']()
     assert 'CANCEL_PRINT' in server.k.gcode and any('comes too early' in g for g in server.console), \
         (server.k.gcode, server.console)
+    # the print completes (end G-code without SPLICER_PRINT_END): the component ends the P3 job itself
+    ended = []
+    orig_end = comp.core.on_print_end
+    comp.core.on_print_end = lambda: ended.append(1)
+    comp.print_state = 'printing'
+    comp._status_update({'print_stats': {'state': 'complete'}})
+    comp._status_update({'print_stats': {'state': 'complete'}})
+    comp.core.on_print_end = orig_end
+    assert ended == [1], ended
+    print('  print complete -> on_print_end once')
     # no marker in a multi-colour file
     open(os.path.join(gdir, 'nomark.gcode'), 'w').write('\n'.join(['M109 S210', 'T0', 'G1 X1 E5', 'T1', 'G1 X2 E5']))
     server.k.gcode.clear(); server.console.clear()
@@ -167,7 +204,7 @@ async def main():
     early = ['M109 S210', 'SPLICER_PRINT_START', 'M83', 'T0', 'G1 X1 E60', 'T1', 'G1 X2 E400',
              '; filament_diameter = 1.75,1.75', '; first_layer_height = 0.2']
     open(os.path.join(gdir, 'early.gcode'), 'w').write('\n'.join(early))
-    comp.core.p3 = {'state': 'idle', 'capabilities': {'first_min': 142.2}}
+    comp.core.p3 = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'first_min': 142.2}}
     server.k.gcode.clear(); server.console.clear()
     comp._status_update({'print_stats': {'state': 'cancelled'}})
     comp._status_update({'print_stats': {'state': 'printing', 'filename': 'early.gcode'}})
@@ -175,8 +212,24 @@ async def main():
     msg = [g for g in server.console if 'cuboid' in g]
     assert msg and 'in filament 1 (T0, P3 input 1)' in msg[0] and '0.20 mm high' in msg[0], server.console
     print('  first piece too short ->', msg[0][3:110], '...')
+    # the early file check: no link calibration since the last path calibration -> cancelled, for P3 files only
+    comp.core.p3 = {'state': 'idle', 'path_cal_id': 'p2'}
+    comp.core.state = 'idle'
+    open(os.path.join(gdir, 'plain.gcode'), 'w').write('\n'.join(['M109 S210', 'G1 X1 E5']))
+    for fn, refused in (('plain.gcode', False), ('a.gcode', True)):
+        server.k.gcode.clear(); server.console.clear()
+        comp._status_update({'print_stats': {'state': 'printing', 'filename': fn}})
+        if refused:
+            await wait(lambda: 'CANCEL_PRINT' in server.k.gcode)
+        else:
+            await asyncio.sleep(0.5)
+        assert ('CANCEL_PRINT' in server.k.gcode) == refused, (fn, server.k.gcode)
+        assert any('link is not calibrated' in g for g in server.console) == refused, (fn, server.console)
+        comp._status_update({'print_stats': {'state': 'cancelled'}})
+    comp.core.out_p3.clear(); comp.core.state = 'idle'
+    print('  link not calibrated since the path calibration -> cancelled; a file without the P3 prints')
     # the P3 refuses JOB_START: error + cancel instead of a pause that never ends
-    comp.core.p3 = {'state': 'idle'}
+    comp.core.p3 = {'state': 'idle', 'path_cal_id': 'p1'}
     comp.core.state = 'idle'
     server.k.gcode.clear(); server.console.clear()
     comp._status_update({'print_stats': {'state': 'printing', 'filename': 'a.gcode'}})
