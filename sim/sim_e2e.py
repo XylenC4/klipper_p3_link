@@ -230,7 +230,7 @@ class Host:
         pr = PR
         s.core.on_live_e(h, pr.live_e)                    # motion_report, local: no delay
         s.core.on_printer_status({'live_e': pr.live_e, 'cmd_e': pr.cmd_e, 'speed_factor': pr.factor,
-                                  'paused': False, 'busy': pr.busy()})
+                                  'paused': pr.paused, 'busy': pr.busy()})
         if not down and s.core.clock_due(h):
             d1 = delay()
             s.up.append((t + d1 + delay(), 'clock', (h, t + d1)))

@@ -155,6 +155,8 @@ class Core:
         self.pf_seen = None             # printer speed factor last seen
         self.user_factor = 1.
         self.last_adjust = -1e9
+        self.feed_seen = None           # P3 feed_stall number already handled
+        self.feed_paused = False        # the feed-check pause has reached the printer
         self.paused_by_p3 = False
         self.paused_reason = ''
         self.load = {}
@@ -944,6 +946,23 @@ class Core:
             self.paused_reason = reason
             self._printer(self.cfg['pause_cmd'])
             self._msg('P3: printer paused: ' + reason)
+    def _feed_stall(self, fs):
+        if self.paused_by_p3 and not self.paused_reason.startswith('P3 feed'):
+            self.paused_by_p3 = False                    # (an own pause before: this one needs the user)
+        self.feed_paused = bool(self.pr.get('paused'))
+        self._pause('P3 feed check: the filament is not feeding')
+        why = ('At E %.0f the printer took %.0f mm of filament, but the filament at the P3 moved only %.0f mm. The'
+               ' extruder is probably slipping on a bad splice, or the filament is stuck. Check the extruder and the'
+               ' filament path, push or pull the filament through if needed, then resume the print.'
+               % (fs.get('e') or 0., fs.get('printer') or 0., fs.get('moved') or 0.))
+        self._error('P3 feed check: ' + why)
+        r = lambda m: self._printer('RESPOND TYPE=command MSG="action:%s"' % (m,))
+        r('prompt_end')
+        r('prompt_begin P3: filament not feeding')
+        r('prompt_text ' + why)
+        r('prompt_footer_button Close|RESPOND TYPE=command MSG=action:prompt_end|secondary')
+        r('prompt_footer_button Resume|RESUME|primary')
+        r('prompt_show')
     def _resume(self):
         if self.paused_by_p3:
             self.paused_by_p3 = False
@@ -1283,8 +1302,22 @@ class Core:
         caps = j.get('capabilities') or {}
         r_nom = max(self._seg_rate(), 0.05)              # filament rate of this segment at 100 %
         # P3 pause: resume once it has finished splicing and the buffer is full enough
+        fs = j.get('feed_stall')
+        if fs and fs.get('n') != self.feed_seen:
+            # the filament stopped moving while the printer extrudes (P3 feed check): pause, the user checks and resumes
+            self.feed_seen = fs.get('n')
+            self._feed_stall(fs)
+            return
         if self.paused_by_p3:
             usable_cap = caps.get('buffer_usable') or 0.
+            if self.paused_reason.startswith('P3 feed'):
+                if self.pr.get('paused'):
+                    self.feed_paused = True
+                elif self.feed_paused:               # the user resumed: the link takes over again
+                    self.feed_paused = False
+                    self.paused_by_p3 = False
+                    self.paused_reason = ''
+                return
             if self.paused_reason.startswith('P3 '):
                 return                                   # P3 error: the user resumes
             # (cut_wait: the P3 needs the printer to use filament before it can cut)
