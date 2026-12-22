@@ -10,6 +10,9 @@
 #   --no-noise            encoder without noise / slips
 # The file gets SPLICER_PRINT_START after its first M109 (heat wait) and SPLICER_PRINT_END after its last extrusion unless
 # it has them. LAT=<min,max> sets the link delay (sim_e2e.py).
+# DRIFT=<file>: the printer's true string mm per E changes along the print, lines '<E mm> <factor>' (linear in
+# between, the last factor after the end; measured on the hardware: +0.5 % over 20 m). CHUNK_MAX=<n>: segments
+# per JOB_ADD_SEGMENTS (the host's chunk_max).
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import os, sys, re, argparse, time as _time
@@ -40,6 +43,7 @@ tools = sorted(set(int(u[1:]) for u in up if re.match(r'^T\d+$', u)))
 est = next((l.split('=', 1)[1].strip() for l in lines if 'estimated printing time (normal mode)' in l), '?')
 P.NIN = max(4, len(tools))
 cfg = {'splice_offset': args.splice_offset, 'tool_map': args.tool_map}
+if os.environ.get('CHUNK_MAX'): cfg['chunk_max'] = int(os.environ['CHUNK_MAX'])
 # first start calibration by a careful user (2 mm feed steps near the colour change, confirms at once)
 store = {}
 g['calibrate'](store, a_true=args.scale, step=2., late=0.)
@@ -48,6 +52,23 @@ print("calibration: encoder -> nozzle %.1f (true %.1f, the encoder starts counti
       % (store['path'], P.P_EN, store.get('scale')))
 drv = g['setup'](lines, a_true=args.scale, store=store, cfg=cfg, hidden=args.hidden, scale=None)
 PR = g['PR']; HOST = g['HOST']
+# the real Moonraker component has the P3 status long before the print: prime the fresh simulated host
+HOST.core.on_p3_status(job.get_status(clock.t), clock.t + g['HOFF'])
+# DRIFT=<file of 'E rel'>: the printer's true string mm per E changes along the print (measured on the hardware)
+import bisect as _bis
+if os.environ.get('DRIFT'):
+    _d = [tuple(map(float, l.split())) for l in open(os.environ['DRIFT']) if l.strip() and not l.lstrip().startswith('#')]
+    _de = [x[0] for x in _d]; _a0 = PR.a
+    def _rel(e):
+        i = _bis.bisect_left(_de, e)
+        if i <= 0: return _d[0][1]
+        if i >= len(_d): return _d[-1][1]
+        (e0, r0), (e1, r1) = _d[i - 1], _d[i]
+        return r0 + (r1 - r0) * (e - e0) / (e1 - e0)
+    _ext = PR._extrude
+    def _extrude_drift(de):
+        PR.a = _a0 * _rel(PR.live_e); _ext(de)
+    PR._extrude = _extrude_drift
 if not args.no_noise:
     OUT.noise, OUT.slip_every, OUT.slip_mm = 0.05, 300., 0.5
 # M220 from the file while the host limits the speed
@@ -114,6 +135,15 @@ print("  file M220: %d lines, %d while the host limited the speed (host's factor
 print("  printing time per speed factor (s): %s" % (', '.join('%s: %.0f' % (k if k == 'paused' else '%d %%' % (100 * k), v)
                                               for k, v in sorted(speed_hist.items(), key=lambda kv: str(kv[0]))),))
 print("  " + g['ref_summary'](c.e0))
+_ev = job.events
+print("  refused by the P3: %d commands %s" % (len(HOST.p3_errors), [x[1][:60] for x in HOST.p3_errors[:2]]))
+print("  scale fit: final %.5f (fit n=%s), references used %d / %d, outliers %d (first at E %s)" % (job.scale,
+      (job.fit or {}).get('n'), sum(1 for x in _ev if x.get('used')), len(_ev), sum(1 for x in _ev if x.get('outlier')),
+      next((round(x['e']) for x in _ev if x.get('outlier')), None)))
+if errs:
+    q = len(errs) // 4 or 1
+    print("  joints by quarter of the print: " + ', '.join('mean %+.1f (min %+.1f max %+.1f)' % (
+          sum(errs[i:i+q]) / len(errs[i:i+q]), min(errs[i:i+q]), max(errs[i:i+q])) for i in range(0, len(errs), q)))
 print("  min buffer loop at the cuts: %.0f mm; P3 errors %s %s" % (min(P.CUT_LOOPS) if P.CUT_LOOPS else -1, P.W.errors, OUT.errors))
 ok = (c.state == 'done' and job.state == 'idle' and PR.starved == 0. and not P.W.errors and not OUT.errors
       and len(errs) == len(c.plan['segments']) - 1 and all(abs(e) < 5. for e in errs))

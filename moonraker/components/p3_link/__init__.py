@@ -277,6 +277,11 @@ class P3Link:
                 if line.startswith('JOB_START') and self.print_state in ('printing', 'paused'):
                     # the P3 does not take the print: it would wait paused for a load that never comes
                     self.tasks.append(self.eventloop.create_task(self._fail_print([self._start_refused(e)])))
+                elif line.startswith('JOB_ADD_SEGMENTS') and self.print_state in ('printing', 'paused'):
+                    # the rest of the plan is missing on the P3: it would go on in one colour (and every later
+                    # chunk is refused too), so the print stops here
+                    self.tasks.append(self.eventloop.create_task(self._fail_print(
+                        ['the P3 refused the next part of the splice plan: %s' % (e,)])))
         if self.store != getattr(self, '_saved', None):
             self._saved = dict(self.store)
             self.database.insert_item(DB_NS, 'calibration', dict(self.store))
