@@ -101,9 +101,20 @@ port: 80
   after slow perimeters) plus `calibration_clearance`; this is re-checked while the buffer drains and the
   calibration is cancelled (refill at once) when it no longer holds. While it runs the P3 reports the
   buffer as full to the printer (slower only just before the sensor).
-- Prints with many short segments leave no room for MIN calibrations: the scale then comes from the
-  **first start calibration** (the printer extrudes slowly while the P3 takes MIN references, no splice
-  follows) and from earlier prints (stored by the host, `JOB_START SCALE=`).
+- Prints with many short segments leave no room for a normal MIN calibration. The P3 then **forces** one at the
+  latest every `calibration_force_interval` (3000 mm of E): it refills only up to `calibration_force_level` before
+  the next cut, with the printer slowed meanwhile, and the splice runs on the low buffer with the printer slowed
+  or paused as after any splice. Without it a 108 m print with 118–177 mm segments had no reference in 100 m and,
+  with the scale drift measured on the real machine (0.911 → 0.918 over 22 m), joints up to 440 mm early; with it
+  (30 forced references, +2 % print time) within 11 mm of their mean (`sim_file.py`, `DRIFT=`).
+- **Encoder track.** Between the MIN references the P3's outlet encoder follows the string: every MIN reference
+  measures the drive mm per encoder mm against an earlier one (same buffer level at both), which also corrects
+  the P3's buffer level estimate, so an encoder that drifts does not drain the buffer. Its points move the
+  joints' line (where the string is now), the slope stays the MIN references' (an encoder 1 % off by the end of
+  the print: within 12.6 mm, `ENC_ERR=0,0.01`).
+- The scale drifts along a spool, so the joints follow the fitted line where the print is, not the latest
+  slope applied to the whole print from its start. The scale for the next print (`JOB_START SCALE=`) comes from
+  a fit over the last MIN references (stored by the host).
 - Each reference records the pair (printer consumed E, P3 outlet length). A fit over the pairs (with a prior
   on the start scale) gives the **scale** (P3 mm per printer E); the remaining joints are cut with it.
 - buffer_max references are still available (`calibration_sensor: max` in `[p3_job]`).

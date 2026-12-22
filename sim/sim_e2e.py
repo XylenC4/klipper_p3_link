@@ -283,6 +283,9 @@ def setup(lines, a_true=1.0, store=None, cfg=None, hidden=0., scale=1.0):
     if os.environ.get('EXACT') == '0':          # comparison: E of the references only from the JOB_SYNC estimates
         cfg = dict(cfg or {}, exact_refs=0)
     HOST = Host(cfg, store); PR = Printer(lines, a_true, hidden_purge=hidden)
+    # the real Moonraker component has the P3 status long before a print: the fresh host holds it at once (a file
+    # with SPLICER_PRINT_START before any wait would start before the first status exchange)
+    HOST.core.p3 = job.get_status(clock.t)
     del JOINT_C[:]
     if not hasattr(job, '_splice_next_sim'):
         job._splice_next_sim = job._splice_next
@@ -364,7 +367,7 @@ def calibrate(store, a_true=1.01, step=5., late=3., screen=False):
     if screen:
         job.cmd_JOB_REQUEST(G(ACTION='calibrate', A=1, B=2, LOAD_OUT=P_GEAR - 100., MATERIAL='PLA'))
     else:
-        HOST.core.on_p3_status(job.get_status(clock.t), clock.t + HOFF)
+        HOST.core.p3 = job.get_status(clock.t)
         HOST.core.cmd_calibrate(1, 2)
     if screen:
         def push(mm): job.cmd_JOB_FEED(G(LENGTH=mm))

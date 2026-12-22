@@ -11,7 +11,7 @@ def p3(level, rate=2., cut_in=None, **kw):
     s = types.SimpleNamespace(loaded=True, state='running', ref=(0., 0.), splice_started=None, splice_cut_at=None,
         splice_head0=0., splice_marks=[(9., 26., 39.)], splice_time_default=40., slow_lead=4., buffer_threshold=5.,
         cal_rate=1.5, cal_draining=False, cal_slow=False, slow_for=None, joints_made=3, feed_run=None, end_cut=None,
-        refill_margin=1., sp=types.SimpleNamespace(head=0., splice_at=24.15, kerf=0.6, status={'step': ''}))
+        refill_margin=1., force_refill=False, sp=types.SimpleNamespace(head=0., splice_at=24.15, kerf=0.6, status={'step': ''}))
     s._level = lambda: level; s._buf_min = lambda: -1.25; s._cal_rate = lambda: rate
     s._geo = lambda k, d=None: -20.6; s._fill_target = lambda: 105.25; s._splice_push = lambda: 75.35
     s._blade_c = lambda: 0.; s._next_joint = lambda: None if cut_in is None else (cut_in, 1)

@@ -436,7 +436,12 @@ class Cfg:
     error = Exception
 class JobCfg(Cfg):
     v = dict(Cfg.v, pair_pla_petg='1, 4, 2')
+    # P3_CFG=k=v,...: [p3_job] options (sim_file.py), else the module's defaults
+    o = dict(kv.split('=', 1) for kv in os.environ.get('P3_CFG', '').split(',') if '=' in kv)
     def get_name(s): return 'p3_job'
+    def getfloat(s, k, d=None, **kw): return float(s.o[k]) if k in s.o else d
+    def getint(s, k, d=None, **kw): return int(s.o[k]) if k in s.o else d
+    def getboolean(s, k, d=None): return s.o[k] not in ('0', 'False', 'false') if k in s.o else d
 class Usage:
     # counting fake of p3_usage: what p3_inputs / p3_splice report
     def __init__(s): s.mm = 0.; s.splices = 0; s.journals = 0; s.consolidations = 0; s.session = False

@@ -12,7 +12,9 @@
 # it has them. LAT=<min,max> sets the link delay (sim_e2e.py).
 # DRIFT=<file>: the printer's true string mm per E changes along the print, lines '<E mm> <factor>' (linear in
 # between, the last factor after the end; measured on the hardware: +0.5 % over 20 m). CHUNK_MAX=<n>: segments
-# per JOB_ADD_SEGMENTS (the host's chunk_max).
+# per JOB_ADD_SEGMENTS (the host's chunk_max). ENC_ERR=<start>,<end>: the encoder's own error (fraction, + counts
+# more) goes linearly from start to end over the print (an encoder that drifts against the drives). P3_CFG=k=v,...:
+# [p3_job] options of the simulated P3 (e.g. encoder_track=0, calibration_force_interval=0 for the old behaviour).
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import os, sys, re, argparse, time as _time
@@ -52,8 +54,6 @@ print("calibration: encoder -> nozzle %.1f (true %.1f, the encoder starts counti
       % (store['path'], P.P_EN, store.get('scale')))
 drv = g['setup'](lines, a_true=args.scale, store=store, cfg=cfg, hidden=args.hidden, scale=None)
 PR = g['PR']; HOST = g['HOST']
-# the real Moonraker component has the P3 status long before the print: prime the fresh simulated host
-HOST.core.on_p3_status(job.get_status(clock.t), clock.t + g['HOFF'])
 # DRIFT=<file of 'E rel'>: the printer's true string mm per E changes along the print (measured on the hardware)
 import bisect as _bis
 if os.environ.get('DRIFT'):
@@ -71,6 +71,12 @@ if os.environ.get('DRIFT'):
     PR._extrude = _extrude_drift
 if not args.no_noise:
     OUT.noise, OUT.slip_every, OUT.slip_mm = 0.05, 300., 0.5
+if os.environ.get('ENC_ERR'):
+    _e0, _e1 = map(float, os.environ['ENC_ERR'].split(','))
+    _ext2 = PR._extrude
+    def _extrude_encerr(de):
+        OUT.enc_err = _e0 + (_e1 - _e0) * min(1., max(0., PR.live_e / max(1., (HOST.core.plan or {}).get('total', 1.)))); _ext2(de)
+    PR._extrude = _extrude_encerr
 # M220 from the file while the host limits the speed
 m220 = {'n': 0, 'while_limited': 0, 'restored_after': []}
 real_exec = PR._exec
@@ -137,6 +143,8 @@ print("  printing time per speed factor (s): %s" % (', '.join('%s: %.0f' % (k if
 print("  " + g['ref_summary'](c.e0))
 _ev = job.events
 print("  refused by the P3: %d commands %s" % (len(HOST.p3_errors), [x[1][:60] for x in HOST.p3_errors[:2]]))
+print("  encoder scale %.5f (from %d reference pairs), buffer calibrations %d (%d forced)" % (
+      job.enc_k, job.enc_k_n, job.cal_count, job.cal_force_count))
 print("  scale fit: final %.5f (fit n=%s), references used %d / %d, outliers %d (first at E %s)" % (job.scale,
       (job.fit or {}).get('n'), sum(1 for x in _ev if x.get('used')), len(_ev), sum(1 for x in _ev if x.get('outlier')),
       next((round(x['e']) for x in _ev if x.get('outlier')), None)))
