@@ -313,28 +313,34 @@ class Core:
                     ' calibration or Printer link calibration on the P3 first')
         return None
     # ---- print
-    def prepare(self, path):
+    def splice_offset(self):
+        """The splice offset the next plan uses: the P3's (Menu > Splice offset), else splice_offset here."""
+        v = (self._job().get('splice_offset') or {}).get('next')
+        return float(v) if v is not None else float(self.cfg['splice_offset'])
+    def prepare(self, path, offset=None):
         """File checks and splice plan of a print file -> {'error'} or {'plan', 'warns',
         'file_temp'}. Seconds on a Raspberry Pi 3: the component runs it in a thread (Moonraker's loop keeps
         answering its websockets); the result is kept per file (path, size, mtime), so the file check at the
         print start and SPLICER_PRINT_START compute it once."""
+        offset = self.splice_offset() if offset is None else float(offset)
         if not isinstance(path, str):
-            return self._prepare_lines(list(path))
+            return self._prepare_lines(list(path), offset)
         st = os.stat(path)
-        key = (path, st.st_size, st.st_mtime, self.calibrated(), repr(self.pr.get('tower')))
+        key = (path, st.st_size, st.st_mtime, self.calibrated(), repr(self.pr.get('tower')), offset)
         with self._prep_lock:
             if self._prep is not None and self._prep[0] == key:
                 return self._prep[1]
             with open(path, 'rb') as f:
                 data = f.read()
-            res = self._prepare_lines(data.decode('utf-8', 'replace').splitlines())
+            res = self._prepare_lines(data.decode('utf-8', 'replace').splitlines(), offset)
             cfg = _tower.settings(self.pr.get('tower'))
             if 'plan' in res and cfg and res['plan']['changes']:
                 res['tower'] = _tower.scan(data, cfg, self.planner.start_marker)
             self._prep = (key, res)
             return res
-    def _prepare_lines(self, lines):
+    def _prepare_lines(self, lines, offset):
         mn = self.pr.get('min_extrude') or 170.
+        self.planner.splice_offset = offset
         errors, warns = _planner.verify(lines, mn, self.planner.start_marker)
         if errors:
             return {'error': '; '.join(errors)}
@@ -346,7 +352,7 @@ class Core:
         if short:
             return {'error': short}
         mark = self.planner.start_marker.upper()
-        return {'plan': plan, 'warns': warns, 'file_temp': _file_temp(lines, mn),
+        return {'plan': plan, 'warns': warns, 'file_temp': _file_temp(lines, mn), 'offset': offset,
                 'uses_p3': any(x.strip().upper().startswith(mark) for x in lines)}
     def _send_tower(self, prep):
         # the purge tower's places in the print file to Klipper's [p3_tower] (none without that section)
@@ -385,8 +391,12 @@ class Core:
         if 'error' in prep:
             raise RuntimeError(prep['error'])
         plan = prep['plan']
+        plan['splice_offset'] = prep.get('offset', self.cfg['splice_offset'])
         self._reset()
         self.file_temp = prep['file_temp']
+        if abs(plan['splice_offset'] - float(self.cfg['splice_offset'])) > 1e-6:
+            self._msg('P3: splice offset %+.1f mm (set on the P3; splice_offset here %+.1f)'
+                      % (plan['splice_offset'], float(self.cfg['splice_offset'])))
         for w in prep['warns']:
             self._msg('P3 file: ' + w)
         self.plan = plan
@@ -408,7 +418,7 @@ class Core:
         mats = ','.join('%d:%s' % (i, m.replace(' ', '_')) for i, m in sorted(plan['materials'].items()))
         # (a print only starts calibrated; without: the P3's own load_out)
         load_out = max(0., self.store['to_extruder'] - self.cfg['load_before_gears']) if self.calibrated() else None
-        line = 'JOB_START'
+        line = 'JOB_START SPLICE_OFFSET=%.1f' % (plan.get('splice_offset', 0.),)
         if mats:
             line += ' MATERIALS=%s' % (mats,)
         if self.cfg['lead']:
@@ -427,10 +437,14 @@ class Core:
     def _resume_job(self, path, now, prep=None):
         # the print was started again after it stopped before it started: the P3 still has the job; same file and
         # parameters -> it goes on with it (no new JOB_START), else refused
-        prep = prep or self.prepare(path)
+        job_off = (self._job().get('splice_offset') or {}).get('job')
+        if job_off is None and self.plan:
+            job_off = self.plan.get('splice_offset')
+        if prep is None or (job_off is not None and abs(prep.get('offset', job_off) - job_off) > 1e-6):
+            prep = self.prepare(path, job_off)       # the prepared job's offset, not the one set for the next print
         if 'error' in prep:
             raise RuntimeError(prep['error'])
-        plan = prep['plan']
+        plan = dict(prep['plan'], splice_offset=prep.get('offset', 0.))
         sig = (self._start_line(plan, path), [list(x) for x in plan['segments']])
         if sig != self.start_sig:
             self.gone_prompt = False                # the dialog again
@@ -984,9 +998,9 @@ class Core:
             self.host_sent = (info, now)
             # ASK=1: the P3 screen asks to heat the nozzle (to HEAT, the print file's temperature) for loading;
             # ASK=2: the extruder did not take the filament: the P3 screen offers to try again
-            self._p3('JOB_HOST NOZZLE=%.0f TARGET=%.0f MIN=%.0f PRINTING=%d HEAT=%.0f ASK=%d'
+            self._p3('JOB_HOST NOZZLE=%.0f TARGET=%.0f MIN=%.0f PRINTING=%d HEAT=%.0f ASK=%d OFFSET=%.1f'
                      % (temp, tgt, self.pr.get('min_extrude') or 170., 1 if info[2] else 0, heat,
-                        ask))
+                        ask, float(self.cfg['splice_offset'])))
     # loading wizard on the P3 screen: its extrude / colour seen / loaded buttons come as requests in the P3
     # status; each is handled once and answered (JOB_REQUEST_DONE, the answer is shown on the screen)
     def _requests(self, j):

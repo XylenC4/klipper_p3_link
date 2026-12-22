@@ -11,7 +11,8 @@
 #   port: 80                  # the P3's Moonraker (80 behind nginx, 7125 direct)
 #   #api_key:                 # if the P3's Moonraker requires one
 #   #tool_map: 0:1, 1:2       # tool -> P3 input (default T<n> -> input n+1)
-#   #splice_offset: 0         # mm: joint later (+) / earlier (-) than the tool change
+#   #splice_offset: 0         # mm: joint later (+) / earlier (-) than the tool change; the P3 screen (Menu > Splice
+#                             # offset) overrides it from the next print on
 #   #lead: 0                  # mm purged while loading before the print's E=0
 #   #end_margin: 50           # mm the filament's tail is still in the extruder gears when the print ends
 #   #pause_cmd: PAUSE / resume_cmd: RESUME

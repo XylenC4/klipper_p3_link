@@ -305,7 +305,8 @@ moonraker.conf:
 host: p3.local          # or the P3's IP address
 port: 80                # the P3's Moonraker (80 behind nginx, 7125 direct)
 #tool_map: 0:1, 1:2     # tool -> P3 input (default T<n> -> input n+1)
-#splice_offset: 0       # mm: joint later (+) / earlier (-) than the tool change
+#splice_offset: 0       # mm: joint later (+) / earlier (-) than the tool change (default: the P3 screen, Menu >
+                        # Splice offset, overrides it from the next print on; the running print keeps its plan)
 #end_margin: 50         # mm the tail is still in the extruder gears when the print ends
 #hot_margin: 5          # C: extruder moves wait until the nozzle is this close to its target
 ```
