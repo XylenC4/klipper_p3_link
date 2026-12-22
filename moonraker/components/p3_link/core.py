@@ -78,7 +78,7 @@ DEFAULTS = {
     'cancel_cmd': 'CANCEL_PRINT',   # the P3 job was stopped (STOP / JOB_ABORT), failed, or the P3 has an error
     'on_p3_error': 'cancel',        # a P3 error while printing (splice failed, cutter, runout, ...): cancel the
                                     # print, or 'pause' (the part so far stays, the user decides)
-    'splice_offset': 0., 'tool_map': '', 'inputs': 8, 'lead': 0.,
+    'splice_offset': 0., 'tool_map': '', 'inputs': 8, 'lead': 0., 'short_margin': 3.,
     # the P3's last cut: so far past the plan that the tail is still end_margin mm in the extruder gears when the
     # print ends (END_OUT = gears->nozzle from the calibration + end_margin); not calibrated: the P3's end_out
     'end_margin': 50.,
@@ -326,7 +326,8 @@ class Core:
         if not isinstance(path, str):
             return self._prepare_lines(list(path), offset)
         st = os.stat(path)
-        key = (path, st.st_size, st.st_mtime, self.calibrated(), repr(self.pr.get('tower')), offset)
+        key = (path, st.st_size, st.st_mtime, self.calibrated(), repr(self.pr.get('tower')), offset,
+               (self._job().get('capabilities') or {}).get('min_segment'), self.store.get('scale'))
         with self._prep_lock:
             if self._prep is not None and self._prep[0] == key:
                 return self._prep[1]
@@ -348,7 +349,7 @@ class Core:
             plan = self.planner.plan(lines, _tower.settings(self.pr.get('tower')))
         except RuntimeError as e:
             return {'error': str(e)}
-        short = self.first_short(plan)
+        short = self.first_short(plan) or self.short_pieces(plan)
         if short:
             return {'error': short}
         mark = self.planner.start_marker.upper()
@@ -518,6 +519,27 @@ class Core:
                 " needs %.0f mm of string for the first piece. Add a cuboid of %d x %d mm, %.2f mm high (layer one"
                 " only), in filament %d (T%d, P3 input %d) to the plate and slice again (adds %.0f mm of filament,"
                 " %.0f mm3)" % (segs[0][1], have, need, side, side, h, tool + 1, tool, segs[0][0], miss, vol))
+    def short_pieces(self, plan, need=None):
+        # None, or the error for colour pieces (not the first, not the last) shorter than the P3 makes (min_segment,
+        # string mm = scale * E) with the purge volume per colour change that fixes it
+        if need is None:
+            need = (self._job().get('capabilities') or {}).get('min_segment')
+        segs = plan.get('segments') or []
+        if not need or len(segs) < 3:
+            return None
+        scale = self.store.get('scale') or 1.
+        short = [(k + 1, s[0], s[1]) for k, s in enumerate(segs) if 0 < k < len(segs) - 1 and scale * s[1] < need]
+        if not short:
+            return None
+        lo = min(x[2] for x in short)
+        miss = need / scale - lo + self.cfg['short_margin']             # printer filament mm on every change
+        dia = max((plan.get('diameters') or {}).values() or [1.75])
+        vol = miss * math.pi * dia * dia / 4.
+        shown = ', '.join('%d (input %d) %.0f mm' % (k, i, scale * e) for k, i, e in short[:8])
+        return ("%d colour piece%s shorter than the P3 makes (at least %.0f mm of filament): piece %s%s. The purge per"
+                " colour change is too small for this file: raise the slicer's flushing volumes by at least %.0f mm3"
+                " (%.0f mm of filament) and slice again" % (len(short), 's are' if len(short) > 1 else ' is', need,
+                shown, ' ...' if len(short) > 8 else '', math.ceil(vol / 10.) * 10., miss))
     def end_out(self):
         # string past the plan's end at the last cut: the gears->nozzle part of the path plus end_margin, so the
         # extruder still grips the tail at the end of the print

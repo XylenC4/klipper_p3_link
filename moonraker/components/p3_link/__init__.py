@@ -139,7 +139,7 @@ class P3Link:
             self.core.msgs.append('P3 link: printer refused %s: %s' % (script, e))
     async def _respond(self, msg):
         logging.info('p3_link: %s', msg)
-        msg = msg.replace('"', "'")
+        msg = msg.replace('"', "'").replace('\n', ' ')     # (a line break makes the RESPOND malformed)
         try:
             await self.klippy_apis.run_gcode('RESPOND MSG="%s"' % (msg,))
         except Exception:
@@ -275,6 +275,10 @@ class P3Link:
                 await self._p3_gcode(line)
             except Exception as e:
                 c.msgs.append('P3 refused %s: %s' % (line.split()[0], e))
+                if line.startswith(('JOB_START', 'JOB_ADD_SEGMENTS')) and c.state == 'prepare':
+                    # the job never started on the P3: nothing of it is kept there (no 'restart the print' later)
+                    c.out_p3 = [l for l in c.out_p3 if not l.startswith(('JOB_ADD_SEGMENTS', 'JOB_START'))]
+                    c.state, c.error = 'error', str(e)
                 if line.startswith('JOB_START') and self.print_state in ('printing', 'paused'):
                     # the P3 does not take the print: it would wait paused for a load that never comes
                     self.tasks.append(self.eventloop.create_task(self._fail_print([self._start_refused(e)])))
@@ -312,11 +316,23 @@ class P3Link:
     async def _fail_print(self, errors, running=False):
         # the print cannot run with the P3: the errors on the console, then the print is cancelled. running: called
         # from the print itself (SPLICER_PRINT_START), so it runs even when print_stats has not reported it yet
+        errors = [e if e.startswith('P3') else 'P3: %s' % (e,) for e in errors]
         for e in errors:
-            await self._respond_error(e if e.startswith('P3') else 'P3: %s' % (e,))
+            await self._respond_error(e)
         await self._respond_error('P3: print cancelled')
         if running or self.print_state in ('printing', 'paused'):
             await self._gcode(self.cfg['cancel_cmd'])
+            await self._cancel_dialog(errors)
+    async def _cancel_dialog(self, errors):
+        # why the print was cancelled, as a dialog in Mainsail / Fluidd (the console lines scroll away)
+        q = lambda t: t.replace('"', "'").replace('\n', ' ')
+        lines = ['prompt_end', 'prompt_begin P3: print cancelled']
+        for e in errors:
+            e = e[4:] if e.startswith('P3: ') else e
+            lines += ['prompt_text %s' % (q(e[i:i + 400]),) for i in range(0, len(e), 400)]
+        lines += ['prompt_footer_button Close|RESPOND TYPE=command MSG=action:prompt_end|primary', 'prompt_show']
+        for l in lines:
+            await self._gcode('RESPOND TYPE=command MSG="action:%s"' % (l,))
     def _start_refused(self, e):
         m = re.search(r'first segment too short: ([\d.]+) mm of string, at least ([\d.]+)', str(e))
         if m and self.core.plan:
