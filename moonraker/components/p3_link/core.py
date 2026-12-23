@@ -11,6 +11,9 @@
 #          ahead in chunks, tool changes re-anchor the plan (JOB_SHIFT for extrusion the file does not show),
 #          speed limited while the P3 splices, slow down / pause when its buffer margin runs out, automatic
 #          resume -> SPLICER_PRINT_END -> JOB_END, JOB_CUTOFF (no retraction; the rest is pulled out at the printer).
+# Exchange: the P3 reports a filament exchange (status swap: runout or an input button) -> pause, nozzle to standby,
+#          part fan full until it is there, a dialog follows the P3's steps (SPLICER_SWAP: eject, skip, load) -> the P3
+#          has spliced the new filament on -> nozzle back to temperature, RESUME.
 # First start: SPLICER_CALIBRATE -> two colours, the user pushes the tip to the extruder (SPLICER_PUSH), feeds with
 #          SPLICER_FEED until the colour changes at the nozzle, SPLICER_COLOR_SEEN: encoder -> extruder and encoder ->
 #          nozzle are stored (store['to_extruder'], store['path']); then the printer extrudes slowly (up to
@@ -93,6 +96,14 @@ DEFAULTS = {
     # nozzle: every extruder move of this host waits until the nozzle is within hot_margin of its target; a
     # target below the printer's min_extrude_temp is refused (nothing is extruded cold)
     'hot_margin': 5.,
+    # filament exchange on the P3 while printing (a spool ran out, or an input button pressed): once the P3 has cut (or
+    # at once when it does not need to), the print pauses (pause_cmd parks), the nozzle goes to swap_standby_temp
+    # (never up), the part fan runs at swap_fan_speed until the nozzle is within swap_standby_margin of it, then back to
+    # where it was; when the P3 has spliced the new filament on: the nozzle back to its temperature (M109), RESUME
+    'swap_standby_temp': 150., 'swap_fan_speed': 1.0, 'swap_standby_margin': 3.,
+    # Klipper's idle_timeout also runs while paused (heaters and motors off: the print cannot resume): this long during
+    # the exchange, then the printer's own [idle_timeout] again (0: left as it is)
+    'swap_idle_timeout': 3600.,
 }
 
 _TEMP_CMD = re.compile(r'^\s*M10[49]\b[^;]*?\b[SR](\d+(?:\.\d+)?)', re.I)
@@ -170,6 +181,8 @@ class Core:
         self.end_sent = False
         self.lost = False
         self.sync_base = None
+        self.swap = None                # filament exchange this host follows: {'n', 'input', 'paused', ...}
+        self.swap_seen = 0              # n of the last exchange taken up
     # ---- inputs
     def on_p3_status(self, st, now):
         self.p3 = st
@@ -963,6 +976,117 @@ class Core:
         r('prompt_footer_button Close|RESPOND TYPE=command MSG=action:prompt_end|secondary')
         r('prompt_footer_button Resume|RESUME|primary')
         r('prompt_show')
+    # ---- filament exchange
+    def _tick_swap(self, j, now):
+        # True: the exchange holds the printer (nothing else to do this tick)
+        sw, done = j.get('swap'), j.get('swap_done') or 0
+        s = self.swap
+        if sw and sw.get('n', 0) > self.swap_seen and (s is None or s['n'] != sw['n']):
+            self.swap_seen = sw['n']
+            s = self.swap = {'n': sw['n'], 'input': sw['input'], 'paused': False, 'cooling': False, 'target': None,
+                             'fan': None, 'shown': None, 'pause_seen': False}
+            why = {'runout': 'input %d ran out', 'manual': 'input %d: exchange asked on the P3',
+                   'missing': 'input %d has no filament'}.get(sw.get('reason'), 'input %d') % (sw['input'],)
+            self._msg('P3: filament exchange: ' + why)
+        if s is None:
+            return False
+        if sw and sw.get('n') == s['n']:
+            stage = sw.get('stage')
+            # (start / room / splice_first: the P3 still needs the printer to use filament: it prints on)
+            if not s['paused'] and stage not in ('start', 'room', 'splice_first'):
+                self._swap_pause(s)
+            if s['paused']:
+                temp = self.pr.get('temp')
+                if s['cooling'] and temp is not None and temp <= self.cfg['swap_standby_temp'] + self.cfg['swap_standby_margin']:
+                    s['cooling'] = False
+                    self._swap_fan(s['fan'])
+                if self.pr.get('paused'):
+                    s['pause_seen'] = True
+                elif s['pause_seen']:
+                    # resumed by hand while the P3 is not ready: it cannot feed, pause again
+                    s['pause_seen'] = False
+                    self._printer(self.cfg['pause_cmd'])
+                    self._error('P3: the filament exchange is not finished: printer paused again')
+            if (stage, sw.get('message')) != s['shown']:
+                s['shown'] = (stage, sw.get('message'))
+                self._swap_dialog(sw, s)
+            return s['paused']
+        # the P3 does not show it any more: finished, or gone with the job
+        self.swap = None
+        self._printer('RESPOND TYPE=command MSG="action:prompt_end"')
+        if s['cooling']:
+            self._swap_fan(s['fan'])
+        if s['paused'] and self.cfg['swap_idle_timeout'] > 0.:
+            self._printer('SET_IDLE_TIMEOUT TIMEOUT=%d' % (round(self.pr.get('idle_timeout') or 600.),))
+        if done >= s['n']:
+            if s['paused']:
+                t = s['target']
+                if t:
+                    self._printer('M109 S%.0f' % (t,))
+                self._msg('P3: input %d exchanged: resuming' % (s['input'],))
+                self.paused_by_p3 = True
+                self._resume()
+            else:
+                self._msg('P3: input %d exchanged' % (s['input'],))
+            return True
+        self._msg('P3: filament exchange of input %d ended with the job' % (s['input'],))
+        return False
+    def _swap_pause(self, s):
+        s['paused'] = True
+        s['target'] = self.pr.get('target')
+        s['fan'] = self.pr.get('fan')
+        if not self.paused_by_p3 and not self.pr.get('paused'):
+            self._printer(self.cfg['pause_cmd'])
+        self.paused_by_p3 = True
+        self.paused_reason = 'P3 filament exchange'
+        standby = self.cfg['swap_standby_temp']
+        if s['target'] is not None and s['target'] > standby:
+            self._printer('M104 S%.0f' % (standby,))
+        if self.cfg['swap_idle_timeout'] > 0.:
+            self._printer('SET_IDLE_TIMEOUT TIMEOUT=%d' % (round(self.cfg['swap_idle_timeout']),))
+        if self.pr.get('temp') is not None and self.pr['temp'] > standby + self.cfg['swap_standby_margin']:
+            s['cooling'] = True
+            self._printer('M106 S%d' % (round(255. * max(0., min(1., self.cfg['swap_fan_speed']))),))
+        self._msg('P3: printer paused for the filament exchange (nozzle %.0f C -> standby %.0f C)'
+                  % (s['target'] or 0., min(standby, s['target'] or standby)))
+    def _swap_fan(self, speed):
+        self._printer('M106 S%d' % (round(255. * max(0., min(1., speed or 0.))),) if speed else 'M107')
+    def _swap_dialog(self, sw, s):
+        n = sw['input']
+        stage = sw.get('stage')
+        r = lambda m: self._printer('RESPOND TYPE=command MSG="action:%s"' % (m,))
+        txt = ''.join(c for c in (sw.get('message') or stage or '') if c not in '"#;*\n|')
+        r('prompt_end')
+        r('prompt_begin P3: filament exchange (input %d)' % (n,))
+        r('prompt_text ' + txt)
+        if s['paused']:
+            r('prompt_text The print is paused, the nozzle waits at %.0f C. Buttons here or input %d on the P3 screen.'
+              % (min(self.cfg['swap_standby_temp'], s['target'] or 1e9), n))
+        else:
+            r('prompt_text The print goes on until the P3 has cut, then it pauses.')
+        if stage == 'eject_wait':
+            r('prompt_button Eject the rest|SPLICER_SWAP INPUT=%d ACTION=eject|primary' % (n,))
+        elif stage == 'eject_failed':
+            r('prompt_button Try again|SPLICER_SWAP INPUT=%d ACTION=eject|primary' % (n,))
+            r('prompt_button Taken out by hand|SPLICER_SWAP INPUT=%d ACTION=skip|secondary' % (n,))
+        elif stage == 'load_wait':
+            r('prompt_button Load the new filament|SPLICER_SWAP INPUT=%d ACTION=load|primary' % (n,))
+        r('prompt_footer_button Close|RESPOND TYPE=command MSG=action:prompt_end|secondary')
+        r('prompt_footer_button Cancel print|%s|error' % (self.cfg['cancel_cmd'],))
+        r('prompt_show')
+    def cmd_swap(self, inp=0, action=''):
+        # SPLICER_SWAP [INPUT=n] [ACTION=eject|skip|load]: without ACTION an exchange of INPUT starts
+        sw = self._job().get('swap')
+        if not inp:
+            if not sw:
+                raise RuntimeError('SPLICER_SWAP: INPUT= needed (no exchange runs)')
+            inp = sw['input']
+        if action:
+            self._p3('JOB_SWAP INPUT=%d ACTION=%s' % (int(inp), action))
+        else:
+            if self.state != 'printing':
+                raise RuntimeError('SPLICER_SWAP: no print running (%s)' % (self.state,))
+            self._p3('JOB_SWAP INPUT=%d' % (int(inp),))
     def _resume(self):
         if self.paused_by_p3:
             self.paused_by_p3 = False
@@ -1301,6 +1425,8 @@ class Core:
         self._answer_refs(now)
         caps = j.get('capabilities') or {}
         r_nom = max(self._seg_rate(), 0.05)              # filament rate of this segment at 100 %
+        if self._tick_swap(j, now):
+            return
         # P3 pause: resume once it has finished splicing and the buffer is full enough
         fs = j.get('feed_stall')
         if fs and fs.get('n') != self.feed_seen:
@@ -1453,6 +1579,7 @@ class Core:
                 'scale': self.store.get('scale'),
                 'to_extruder': self.store.get('to_extruder'), 'factor': round(self.factor, 3),
                 'paused_by_p3': self.paused_by_p3, 'reason': self.paused_reason, 'warnings': list(self.warnings),
+                'swap': None if self.swap is None else {k: self.swap[k] for k in ('n', 'input', 'paused', 'cooling')},
                 'segments': len(self.plan['segments']) if self.plan else 0, 'sent': self.sent,
                 'shift': round(self.shift, 2), 'error': self.error,
                 'clock': (lambda o: None if o is None else {'offset': round(o[0], 4), 'round_trip': round(o[1], 4)})(

@@ -18,7 +18,7 @@ the print runs.
 | Path | Content |
 |---|---|
 | `moonraker/components/p3_link/` | Moonraker component (symlinked into Moonraker): `__init__.py` connection to the P3, printer status, remote methods; `core.py` state machine without I/O; `planner.py` splice plan from the G-code file |
-| `config/p3_host.cfg` | Klipper macros: `SPLICER_PRINT_START`, `SPLICER_PRINT_END`, `T0`-`T7`, `SPLICER_CALIBRATE`, `SPLICER_PUSH`, `SPLICER_FEED`, `SPLICER_COLOR_SEEN`, `SPLICER_LOAD_RETRY`, `SPLICER_UNLOAD`, `SPLICER_STATUS` |
+| `config/p3_host.cfg` | Klipper macros: `SPLICER_PRINT_START`, `SPLICER_PRINT_END`, `T0`-`T7`, `SPLICER_CALIBRATE`, `SPLICER_PUSH`, `SPLICER_FEED`, `SPLICER_COLOR_SEEN`, `SPLICER_LOAD_RETRY`, `SPLICER_UNLOAD`, `SPLICER_SWAP`, `SPLICER_STATUS` |
 | `tools/install.sh` | links the component and the macros |
 | `tools/splice_offset_tool.html` | splice offset calibration: a page (open it in a browser, no server) that generates a single-layer test G-code: rows of pad, straight line with a tool change at a trial offset, pad; a scale in mm of filament under every line; reading: `splice_offset = current + row value - scale reading` |
 | `sim/` | simulation: `p3world.py` (the real P3 modules of klipper_p3_CM3 on a simulated filament path, buffer, encoder with errors), `sim_e2e.py` (printer playing G-code + this component's core + the P3), `gcodegen.py` (synthetic slicer output) |
@@ -240,6 +240,14 @@ back), `SPLICER_COLOR_SEEN`.
 - P3 error (splice failed, cutter, input runout, encoder mismatch) → the print is cancelled, the reason in red
   on the console (`on_p3_error: pause` keeps it paused instead).
 - Printer pause / cancel → P3 pause / abort; a running splice finishes or stops safely, heater off.
+- **Filament exchange** (a spool runs out at its presence switch on the P3, or an input's button is pressed on the
+  P3 screen during the print, or `SPLICER_SWAP INPUT=n`): the P3 stops feeding, lets the printer make room and cuts
+  (or makes a planned splice that is close first); then the print pauses (`pause_cmd` parks), the nozzle goes to
+  `swap_standby_temp` (150 °C) with the part fan at `swap_fan_speed` until it is there, then the fan as before. A
+  dialog follows the P3: eject the rest (the input's button or the dialog; failed: try again or "taken out by
+  hand"), insert the new filament, load it (button or dialog). The P3 splices it on, the nozzle heats back
+  (`M109`), the print resumes. A resume by hand before that pauses again. An input that does not feed is only
+  ejected and loaded; its new filament is homed at its next splice.
 - **Heartbeat** both ways: link lost → printer pauses after a timeout; the P3 idles safely (nothing heating).
 
 ## 8. User interface
@@ -309,6 +317,8 @@ port: 80                # the P3's Moonraker (80 behind nginx, 7125 direct)
                         # Splice offset, overrides it from the next print on; the running print keeps its plan)
 #end_margin: 50         # mm the tail is still in the extruder gears when the print ends
 #hot_margin: 5          # C: extruder moves wait until the nozzle is this close to its target
+#swap_standby_temp: 150 # C: nozzle while the P3 exchanges filament (the part fan at swap_fan_speed until it is there)
+#swap_fan_speed: 1.0
 ```
 
 printer.cfg: `[include p3_host.cfg]`. Slicer: `SPLICER_PRINT_START` anywhere in the start G-code (before any

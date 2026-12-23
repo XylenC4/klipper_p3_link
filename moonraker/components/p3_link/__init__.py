@@ -18,6 +18,8 @@
 #   #pause_cmd: PAUSE / resume_cmd: RESUME
 #   #cancel_cmd: CANCEL_PRINT   (P3 job stopped on the P3, failed, or a P3 error)
 #   #on_p3_error: cancel      # a P3 error while printing cancels the print; pause: keep it paused instead
+#   #swap_standby_temp: 150   # C: nozzle while the P3 exchanges filament (part fan at swap_fan_speed until there)
+#   #swap_fan_speed: 1.0
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from __future__ import annotations
@@ -28,7 +30,7 @@ DB_NS = 'p3_link'
 TICK = 0.25
 OBJECTS = {'motion_report': ['live_position', 'live_extruder_velocity'], 'toolhead': ['position'],
            'gcode_move': ['speed_factor'], 'print_stats': ['state', 'filename'],
-           'pause_resume': ['is_paused'], 'extruder': ['can_extrude', 'temperature', 'target']}
+           'pause_resume': ['is_paused'], 'extruder': ['can_extrude', 'temperature', 'target'], 'fan': ['speed']}
 
 class P3Link:
     def __init__(self, config):
@@ -65,7 +67,7 @@ class P3Link:
         self.server.register_event_handler('server:klippy_ready', self._klippy_ready)
         self.server.register_event_handler('server:status_update', self._status_update)
         for name in ('print_start', 'tool', 'print_end', 'calibrate', 'push', 'feed', 'color_seen', 'load_retry',
-                     'unload', 'status'):
+                     'unload', 'status', 'swap'):
             self.server.register_remote_method('p3_' + name, getattr(self, '_rm_' + name))
         self.server.register_endpoint('/server/p3/status', ['GET'], self._ep_status)
     async def component_init(self):
@@ -88,6 +90,8 @@ class P3Link:
             cf = await self.klippy_apis.query_objects({'configfile': ['settings']})
             st = (cf.get('configfile') or {}).get('settings') or {}
             self.pr['tower'] = st.get('p3_tower')       # purge tower speed / temperature (None: not set up)
+            # the printer's own idle timeout (set back after a filament exchange)
+            self.pr['idle_timeout'] = float((st.get('idle_timeout') or {}).get('timeout', 600.))
             ex = st.get('extruder') or {}
             if 'min_extrude_temp' in ex:
                 self.pr['min_extrude'] = float(ex['min_extrude_temp'])
@@ -131,6 +135,9 @@ class P3Link:
             self.pr['temp'] = ex['temperature']
         if 'target' in ex:
             self.pr['target'] = ex['target']
+        fan = st.get('fan') or {}
+        if 'speed' in fan:
+            self.pr['fan'] = fan['speed']
     async def _gcode(self, script):
         try:
             await self.klippy_apis.run_gcode(script)
@@ -411,6 +418,8 @@ class P3Link:
         await self._run(self.core.cmd_load_retry)
     async def _rm_unload(self):
         await self._run(self.core.cmd_unload)
+    async def _rm_swap(self, input=0, action=''):
+        await self._run(self.core.cmd_swap, int(input or 0), str(action or '').lower())
     async def _rm_status(self):
         st = self.core.status()
         j = self.p3_status
