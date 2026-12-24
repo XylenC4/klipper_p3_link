@@ -248,6 +248,11 @@ back), `SPLICER_COLOR_SEEN`.
   hand"), insert the new filament, load it (button or dialog). The nozzle heats back while the P3 loads and splices it
   (`M104`); once spliced on, `M109` waits for the rest and the print resumes by itself. A resume by hand before that pauses again. An input that does not feed is only
   ejected and loaded; its new filament is homed at its next splice.
+  Default `swap_mode: slow`: when the feeding input runs out, the print does **not** pause. From the cut on it
+  goes on at `swap_speed` (10 %) on the filament still in the buffer; the P3 drives the rest out by itself, the
+  new filament loads by itself 2 s after it is inserted (`[p3_job] swap_auto`), the P3 splices it on and the
+  speed goes back. Only if the buffer gets down to `swap_reserve` (15 mm usable) first, the pause above follows.
+  `swap_mode: pause` always pauses.
   **Another filament instead:** while the exchange waits (eject / load), press *another* input's number on the P3
   screen (or *Use input N* in the dialog, `SPLICER_SWAP INPUT=N ACTION=use`): that input takes every piece of the
   exchanged one from now on (also in plan parts sent later). After a cut its filament is homed and spliced on;

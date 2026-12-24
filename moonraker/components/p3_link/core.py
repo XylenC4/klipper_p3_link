@@ -102,6 +102,11 @@ DEFAULTS = {
     # where it was; once the new filament is in (the P3 loads / splices it): the nozzle heats back meanwhile (M104),
     # when the P3 has spliced it on: M109 (waits for the rest), RESUME
     'swap_standby_temp': 150., 'swap_fan_speed': 1.0, 'swap_standby_margin': 3.,
+    # swap_mode 'slow' (default): no pause, the print goes on at swap_speed (speed factor) from the cut until the new
+    # filament is spliced on (the P3 drives the rest out and loads the new filament by itself); the pause above only
+    # if the buffer gets down to swap_reserve mm of usable filament first (or the P3 says it is empty). 'pause': always
+    # the pause
+    'swap_mode': 'slow', 'swap_speed': 0.10, 'swap_reserve': 15.,
     # Klipper's idle_timeout also runs while paused (heaters and motors off: the print cannot resume): this long during
     # the exchange, then the printer's own [idle_timeout] again (0: left as it is)
     'swap_idle_timeout': 3600.,
@@ -167,6 +172,7 @@ class Core:
         self.sent_factor = None
         self.pf_seen = None             # printer speed factor last seen
         self.user_factor = 1.
+        self.swap_factor = None     # speed factor while a filament exchange runs without a pause (swap_mode slow)
         self.last_adjust = -1e9
         self.feed_seen = None           # P3 feed_stall number already handled
         self.feed_paused = False        # the feed-check pause has reached the printer
@@ -1029,7 +1035,21 @@ class Core:
             stage = sw.get('stage')
             # (start / room / splice_first: the P3 still needs the printer to use filament: it prints on)
             if not s['paused'] and stage not in ('start', 'room', 'splice_first'):
-                self._swap_pause(s)
+                if self.cfg['swap_mode'] == 'slow' and sw.get('cut') and not self.pr.get('paused'):
+                    usable = j.get('usable_level')
+                    if not s.get('slow'):
+                        s['slow'] = True
+                        self.swap_factor = self.cfg['swap_speed']
+                        self._msg('P3: input %d ran out: the print goes on at %d %% until the new filament is'
+                                  ' spliced on (insert it, it loads by itself)'
+                                  % (s['input'], round(100. * self.cfg['swap_speed'])))
+                    elif j.get('starved') or j.get('rate_pause') or (
+                            usable is not None and usable <= self.cfg['swap_reserve']):
+                        self.swap_factor = None
+                        self._swap_pause(s)
+                        self._msg('P3: the buffer is nearly empty before the new filament is spliced on: paused')
+                else:
+                    self._swap_pause(s)
             if s['paused']:
                 temp = self.pr.get('temp')
                 if s['cooling'] and temp is not None and temp <= self.cfg['swap_standby_temp'] + self.cfg['swap_standby_margin']:
@@ -1060,6 +1080,10 @@ class Core:
             return s['paused']
         # the P3 does not show it any more: finished, or gone with the job
         self.swap = None
+        if self.swap_factor is not None:
+            self.swap_factor = None
+            if not s['paused']:
+                self._msg('P3: input %d spliced on: full speed again' % (s['input'],))
         self._printer('RESPOND TYPE=command MSG="action:prompt_end"')
         if s['cooling']:
             self._swap_fan(s['fan'])
@@ -1086,6 +1110,7 @@ class Core:
         # the print stopped during an exchange: its dialog goes (its buttons would ask a P3 that no longer
         # exchanges), the fan back if it still cooled to the standby
         s, self.swap = self.swap, None
+        self.swap_factor = None
         if s is None:
             return
         self._printer('RESPOND TYPE=command MSG="action:prompt_end"')
@@ -1587,6 +1612,8 @@ class Core:
                 self._msg('P3: speed factor %d %% taken as the user\'s' % (round(100. * pf),))
             self.sent_factor = None
         f = max(self.cfg['min_factor'], min(self.user_factor, self.factor))
+        if self.swap_factor is not None:
+            f = min(f, self.swap_factor)            # (an exchange without a pause: below min_factor on purpose)
         if self.sent_factor is None or abs(f - self.sent_factor) > 0.02:
             self.sent_factor = f
             self.sent_hist.append((now, round(f, 2)))

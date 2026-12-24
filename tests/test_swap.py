@@ -10,6 +10,12 @@
 #   eject failed: nothing comes back to the switch -> retry offered, 'taken out by hand' (skip) goes on.
 #   use_cut: the feeding input runs out; the user presses another input (a new spool in input 3) instead: its
 #     filament is spliced on and takes all pieces of input 1 from now on.
+#   (the kinds above with swap_mode pause and the P3's swap_auto off: the pause and the presses)
+#   slow_cut: the default (swap_mode slow, the P3's swap_auto): the feeding input runs out far from a planned cut ->
+#     no pause, the print goes on at 10 % (M220 S10) from the cut; the P3 drives the rest out by itself, the user only
+#     inserts a new spool (no press: it loads after 2 s), the P3 splices it on, full speed again, the print finishes.
+#   slow_low: as slow_cut, but the buffer gets down to swap_reserve before the user is there: the usual pause
+#     (standby, reheat, RESUME) after all.
 #   park_use / park_merge: input 2's spool ends while it is cut and parked at a splice switch-over (runout detection
 #     through the splice): the exchange starts right after the splice, no cut; the user chooses input 3 (a new
 #     spool: its next splice homes it) or input 1, the one feeding (input 2's pieces merge into it: those joints go).
@@ -32,8 +38,11 @@ def run(kind):
     lines, truth = generate([[0], [0], [0], [0, 1], [1], [1, 0], [0], [0], [0, 1], [1]], layers=50, e_per_layer=60.)
     store = {}
     g['calibrate'](store, a_true=1.01, step=2., late=0.)
-    drv = g['setup'](lines, a_true=1.01, store=store, cfg={}, scale=None)
+    slow = kind.startswith('slow')
+    cfg = {} if kind == 'slow_cut' else {'swap_reserve': 90.} if kind == 'slow_low' else {'swap_mode': 'pause'}
+    drv = g['setup'](lines, a_true=1.01, store=store, cfg=cfg, scale=None)
     PR, HOST, job, clock = g['PR'], g['HOST'], g['job'], g['clock']
+    job.swap_auto = slow
     inp = P.inp
     ROD = -P.PARK - 40.                       # the presence switches, before the park position
     def present(i):
@@ -57,13 +66,15 @@ def run(kind):
                 pr['fan'] = 0.
             if not from_file:
                 return
+        if w and w[0] == 'M220':
+            pr.setdefault('speed', []).append((round(clock.t, 1), int(float(w[1][1:])), job.swap and job.swap['stage']))
         if up.startswith('RESPOND') and 'ACTION:PROMPT_BEGIN' in up:
             pr['log'].append((round(clock.t, 1), 'DIALOG', None, PR.paused))
         return ex(line, from_file)
     PR._exec = exec_
     st = {'stage': None, 'pressed': [], 'stages': [], 'at': None, 'paused_at': None, 'resumed': None,
           'fan_full': None, 'fan_back': None}
-    far = kind in ('runout_cut', 'manual_cut', 'use_cut')          # far from the next planned cut: the exchange cuts itself
+    far = kind in ('runout_cut', 'manual_cut', 'use_cut', 'slow_cut', 'slow_low')          # far from the next planned cut: the exchange cuts itself
     def press(i):
         P.trigger_touch((i + 0.5) * inp.bar_width / inp.active, 450)
         st['pressed'].append((round(clock.t, 1), i + 1, job.swap and job.swap['stage']))
@@ -110,7 +121,7 @@ def run(kind):
             if st['at'] is None and c.state == 'printing' and PR.live_e > 900. and job.cur == 0 and job.loaded \
                     and job.splice_started is None and (R > 180. or not far):
                 st['at'] = round(PR.live_e)
-                if kind in ('runout', 'skip', 'runout_cut', 'use_cut'):
+                if kind in ('runout', 'skip', 'runout_cut', 'use_cut', 'slow_cut', 'slow_low'):
                     s = W.spool(0)
                     s['tail'] = ROD + 1.                  # the spool's end just past the presence switch
                     if kind == 'skip':
@@ -135,6 +146,11 @@ def run(kind):
                 press(2)
             st['wait_from'] = t
             return
+        if slow:
+            if sw['stage'] in ('eject_wait', 'eject_failed'):
+                st['slow_wait'] = sw['stage']              # (should not happen: the P3 drives the rest out itself)
+            if sw['stage'] != 'load_wait':
+                return
         if sw['stage'] == 'eject_wait':
             if kind == 'skip' and 'stuck' in st:
                 # the rest got stuck: the drive turns, nothing moves (taken out of the drive's reach)
@@ -146,8 +162,12 @@ def run(kind):
             HOST.core.cmd_swap(0, 'skip')                  # taken out by hand (Mainsail dialog)
             st['wait_from'] = t
         elif sw['stage'] == 'load_wait':
-            if t - st['wait_from'] < 40.:
+            if t - st['wait_from'] < (20. if kind == 'slow_cut' else 120. if kind == 'slow_low' else 40.):
                 return                                     # (fetches the new spool)
+            if slow:
+                if not present(i):
+                    new_spool(i)                           # (inserted only: it loads by itself)
+                return
             if not present(i):
                 new_spool(i)
             if kind in ('runout', 'runout_cut'):
@@ -166,6 +186,8 @@ def check(kind):
     assert c.state == 'done', (c.state, c.error, job.state, job.error, st)
     assert not W.errors, W.errors
     assert job.swap is None
+    if kind.startswith('slow'):
+        return check_slow(kind, g, c, job, PR, st, pr)
     log = pr['log']
     print('  %s at E %s: stages %s' % (kind, st['at'], ' > '.join(st['stages'])))
     print('    paused %s, resumed %s, presses %s' % (st['paused_at'], st['resumed'], st['pressed']))
@@ -213,6 +235,33 @@ def check(kind):
         assert 'eject_failed' in st['stages'], st['stages']
     return st
 
+def check_slow(kind, g, c, job, PR, st, pr):
+    sp = pr.get('speed') or []
+    print('  %s at E %s: stages %s' % (kind, st['at'], ' > '.join(st['stages'])))
+    print('    speed factors %s' % ([x for x in sp if x[2] is not None] + [x for x in sp if x[2] is None][-2:],))
+    print('    paused %s, resumed %s, presses %s' % (st['paused_at'], st['resumed'], st['pressed']))
+    if os.environ.get('SLOW_LOG'):
+        for t, m in g['HOST'].log:
+            if 'exchange' in m or 'speed' in m or 'spliced' in m or 'ran out' in m or 'paused' in m:
+                print('      %.1f %s' % (t, m[:140]))
+    assert not st['pressed'] and 'slow_wait' not in st, (st['pressed'], st.get('slow_wait'))
+    assert 'cut' in st['stages'] and 'eject' in st['stages'] and 'load' in st['stages'] \
+        and 'splice' in st['stages'], st['stages']
+    assert any(x[1] == 10 and x[2] is not None for x in sp), sp
+    after = [x for x in sp if x[0] > max(y[0] for y in sp if y[1] == 10)]
+    assert after and after[-1][1] >= 90, sp                 # (full speed again after the exchange)
+    if kind == 'slow_cut':
+        assert st['paused_at'] is None, st['paused_at']
+    else:
+        assert st['paused_at'] and st['resumed'] and abs(st['resumed'][2] - PRINT_T) < 1., (st['paused_at'], st['resumed'])
+    sc = st.get('swap_c') or []
+    arr = PR.arrivals
+    PR.arrivals = [a for a in arr if not any(abs(a[0] - x) < 10. for x in sc)]
+    errs = g['arrival_errors']()
+    print('    exchange joints %s, joints at the nozzle (E error): %s' % (sc, ' '.join('%+.1f' % e for e in errs)))
+    assert len(sc) == 1 and errs and max(abs(e) for e in errs) < 6., (sc, errs)
+    return st
+
 def check_use(kind, c, job, st, sc, arr):
     print('    chosen: %s, substitutions %s' % (st.get('use'), job.subst))
     assert st.get('use') and 'eject' not in st['stages'], st     # (the rest of the old filament stays)
@@ -243,7 +292,7 @@ def check_use(kind, c, job, st, sc, arr):
     return st
 
 g_errs = [None]
-for kind in sys.argv[1:] or ('runout', 'runout_cut', 'manual', 'manual_cut', 'skip', 'use_cut', 'park_use',
+for kind in sys.argv[1:] or ('slow_cut', 'slow_low', 'runout', 'runout_cut', 'manual', 'manual_cut', 'skip', 'use_cut', 'park_use',
                              'park_merge'):
     check(kind)
 print('swap test OK')
