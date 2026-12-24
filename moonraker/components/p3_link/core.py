@@ -121,6 +121,7 @@ class Core:
         self.cfg.update(cfg or {})
         self.store = store if store is not None else {}
         self._prep = None                   # (file key, prepare() result): the file check and the start share it
+        self.prep_events = []               # pre-processing progress lines for the console (sent by the component)
         self._prep_lock = threading.Lock()
         self.planner = _planner.Planner(tool_map=_planner.parse_tool_map(self.cfg['tool_map']),
                                         splice_offset=self.cfg['splice_offset'], n_inputs=int(self.cfg['inputs']))
@@ -332,7 +333,7 @@ class Core:
         """The splice offset the next plan uses: the P3's (Menu > Splice offset), else splice_offset here."""
         v = (self._job().get('splice_offset') or {}).get('next')
         return float(v) if v is not None else float(self.cfg['splice_offset'])
-    def prepare(self, path, offset=None):
+    def prepare(self, path, offset=None, report=False):
         """File checks and splice plan of a print file -> {'error'} or {'plan', 'warns',
         'file_temp'}. Seconds on a Raspberry Pi 3: the component runs it in a thread (Moonraker's loop keeps
         answering its websockets); the result is kept per file (path, size, mtime), so the file check at the
@@ -346,22 +347,43 @@ class Core:
         with self._prep_lock:
             if self._prep is not None and self._prep[0] == key:
                 return self._prep[1]
+            rep = self._prep_reporter(os.path.basename(path)) if report else None
+            if rep:
+                rep(0.)
             with open(path, 'rb') as f:
                 data = f.read()
-            res = self._prepare_lines(data.decode('utf-8', 'replace').splitlines(), offset)
+            res = self._prepare_lines(data.decode('utf-8', 'replace').splitlines(), offset, rep)
             cfg = _tower.settings(self.pr.get('tower'))
             if 'plan' in res and cfg and res['plan']['changes']:
                 res['tower'] = _tower.scan(data, cfg, self.planner.start_marker)
+            if rep:
+                rep(1.)
             self._prep = (key, res)
             return res
-    def _prepare_lines(self, lines, offset):
+    def _prep_reporter(self, name):
+        # progress(0..1) -> a console line and JOB_PREP for the P3 screen at every new 10 % step
+        # Klipper's G-code parser: no '"' inside the quoted value, and ';', '#', '*' end the line
+        name = name.replace('"', "'").replace(';', ',').replace('#', '_').replace('*', '_')
+        last = [-1]
+        def rep(frac):
+            pct = min(100, int(frac * 100. + 1e-9) // 10 * 10)
+            if pct <= last[0]:
+                return
+            last[0] = pct
+            self.prep_events.append('P3: preparing %s: %d %%' % (name, pct))
+            self._p3('JOB_PREP PERCENT=%d FILE="%s"' % (pct, name))
+        return rep
+    def _prepare_lines(self, lines, offset, rep=None):
         mn = self.pr.get('min_extrude') or 170.
         self.planner.splice_offset = offset
-        errors, warns = _planner.verify(lines, mn, self.planner.start_marker)
+        # progress: the start G-code check ~1/3 of the time, the plan ~2/3 (measured, 420 k lines)
+        errors, warns = _planner.verify(lines, mn, self.planner.start_marker,
+                                        progress=rep and (lambda f: rep(0.35 * f)))
         if errors:
             return {'error': '; '.join(errors)}
         try:
-            plan = self.planner.plan(lines, _tower.settings(self.pr.get('tower')))
+            plan = self.planner.plan(lines, _tower.settings(self.pr.get('tower')),
+                                     progress=rep and (lambda f: rep(0.35 + 0.6 * f)))
         except RuntimeError as e:
             return {'error': str(e)}
         short = self.first_short(plan) or self.short_pieces(plan)

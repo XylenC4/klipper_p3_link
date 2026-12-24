@@ -46,8 +46,9 @@ class Planner:
         if not 1 <= i <= self.n_inputs:
             raise PlanError("tool T%d maps to input %d (1..%d)" % (tool, i, self.n_inputs))
         return i
-    def plan(self, lines, tower=None):
+    def plan(self, lines, tower=None, progress=None):
         # tower: [p3_tower] settings (tower.settings): the purge tower runs at its own speed (rates only)
+        # progress: called with 0..1 every 4096 lines
         lines = list(lines)
         start = 0
         for k, raw in enumerate(lines):
@@ -72,7 +73,10 @@ class Planner:
         moves = 0
         first_tool = None
         in_tower, layers = False, 0
+        n_lines = max(1, len(lines))
         for k, raw in enumerate(lines):
+            if progress is not None and not k & 0xfff:
+                progress(k / float(n_lines))
             line = raw.split(';', 1)[0].strip()
             if raw.lstrip().startswith(';'):
                 it = _tower.is_tower(raw.strip())
@@ -267,7 +271,8 @@ def _purge_volume(cfg):
         return _num(cfg['multimaterial_purging']) * min(mult) / 100.
     return None
 
-def verify(lines, min_extrude=170., start_marker='SPLICER_PRINT_START', max_retract=15., end_marker='SPLICER_PRINT_END'):
+def verify(lines, min_extrude=170., start_marker='SPLICER_PRINT_START', max_retract=15., end_marker='SPLICER_PRINT_END',
+           progress=None):
     """Prerequisites of a print file for the P3: (errors, warnings). Errors cancel the print.
     - a file with two or more tools (T<n>) needs SPLICER_PRINT_START, or it prints in one colour
     SPLICER_PRINT_START may stand anywhere in the start G-code: a nozzle that is not hot when the P3 is ready to load
@@ -288,7 +293,10 @@ def verify(lines, min_extrude=170., start_marker='SPLICER_PRINT_START', max_retr
     deep = None                     # the deepest retraction after the marker: (mm, line)
     over = None                     # the first line pulling back more than max_retract
     a_rel, a_last, a_net, a_peak = False, 0., 0., 0.
+    n_lines = max(1, len(lines))
     for k, raw in enumerate(lines):
+        if progress is not None and not k & 0xfff:
+            progress(k / float(n_lines))        # progress(0..1): every 4096 lines
         line = raw.split(';', 1)[0].strip()
         if not line:
             continue

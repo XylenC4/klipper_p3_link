@@ -257,6 +257,7 @@ class P3Link:
                 self.core.on_printer_status(pr)
                 now = time.monotonic()
                 self.core.tick(now)
+                self._prep_progress()
                 if self.ws is not None and self.core.clock_due(now):
                     self.eventloop.create_task(self._clock_query())
                 await self._flush()
@@ -264,6 +265,14 @@ class P3Link:
                 logging.exception('p3_link: tick')
             finally:
                 self.sending = False
+    def _prep_progress(self):
+        # pre-processing progress straight to the console (Moonraker's gcode response broadcast): a message
+        # through Klipper would wait behind a running M190 / M109 of the start G-code
+        ev = self.core.prep_events
+        while ev:
+            m = ev.pop(0)
+            logging.info('p3_link: %s', m)
+            self.server.send_event('server:gcode_response', '// ' + m)
     async def _flush(self):
         if getattr(self, '_flush_lock', None) is None:
             self._flush_lock = asyncio.Lock()
@@ -355,7 +364,7 @@ class P3Link:
             return
         path = self._gcode_path(filename)
         def check():
-            prep = self.core.prepare(path)      # kept for SPLICER_PRINT_START
+            prep = self.core.prepare(path, report=True)     # kept for SPLICER_PRINT_START
             if 'error' in prep:
                 return [prep['error']]
             missing = self.core.cal_missing() if prep.get('uses_p3') else None
@@ -393,7 +402,7 @@ class P3Link:
         path = self._gcode_path(self.pr.get('filename'))
         try:
             # the plan in a thread: seconds on a Pi 3, the loop keeps the websockets alive
-            prep = await asyncio.get_running_loop().run_in_executor(None, self.core.prepare, path)
+            prep = await asyncio.get_running_loop().run_in_executor(None, lambda: self.core.prepare(path, report=True))
             self.core.on_print_start(path, time.monotonic(), prep)
         except Exception as e:
             await self._flush()
