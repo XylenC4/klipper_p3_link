@@ -322,7 +322,24 @@ port: 80                # the P3's Moonraker (80 behind nginx, 7125 direct)
 ```
 
 printer.cfg: `[include p3_host.cfg]`. Slicer: `SPLICER_PRINT_START` anywhere in the start G-code (before any
-extrusion; if the nozzle is not hot when the P3 is ready to load, the printer and the P3 screen ask to heat it), `SPLICER_PRINT_END` in the end G-code before the heaters go off; keep the tool changes `T<n>`.
+extrusion; if the nozzle is not hot when the P3 is ready to load, the printer and the P3 screen ask to heat it),
+followed by the first tool, `T{initial_tool}` in PrusaSlicer / OrcaSlicer, `SPLICER_PRINT_END` in the end G-code
+before the heaters go off; keep the tool changes `T<n>`. The slicer writes its own first `T<n>` only after the start
+G-code: without `T{initial_tool}` a purge line in the start G-code counts as filament 1 (T0), and a print that starts
+on another filament gets a first piece of a few mm on input 1 (refused: *the first colour change comes too early*).
+
+```
+M190 S{first_layer_bed_temperature[0]}
+M109 S{first_layer_temperature[0]}
+G28
+SPLICER_PRINT_START
+T{initial_tool}
+G92 E0
+G1 X20 Y5 Z0.4 F4000
+G1 X100 Y5 E20 F500     ; purge line: already the first filament
+G92 E0
+```
+
 Nozzle temperature: every extruder move of the link waits until the nozzle is within `hot_margin` of its
 target, and nothing is extruded with a target below the printer's `min_extrude_temp` (`SPLICER_PRINT_START`
 refuses then: heat in the start G-code before it; a load waits; the wizard shows why).
