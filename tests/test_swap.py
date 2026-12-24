@@ -8,6 +8,11 @@
 #   manual: an input that does not feed is pressed on the P3 screen: the print pauses, the input is ejected, new
 #     filament inserted and pressed again; the print goes on and its next splice homes the new filament.
 #   eject failed: nothing comes back to the switch -> retry offered, 'taken out by hand' (skip) goes on.
+#   use_cut: the feeding input runs out; the user presses another input (a new spool in input 3) instead: its
+#     filament is spliced on and takes all pieces of input 1 from now on.
+#   park_use / park_merge: input 2's spool ends while it is cut and parked at a splice switch-over (runout detection
+#     through the splice): the exchange starts right after the splice, no cut; the user chooses input 3 (a new
+#     spool: its next splice homes it) or input 1, the one feeding (input 2's pieces merge into it: those joints go).
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'sim'))
@@ -58,7 +63,7 @@ def run(kind):
     PR._exec = exec_
     st = {'stage': None, 'pressed': [], 'stages': [], 'at': None, 'paused_at': None, 'resumed': None,
           'fan_full': None, 'fan_back': None}
-    far = kind in ('runout_cut', 'manual_cut')          # far from the next planned cut: the exchange cuts itself
+    far = kind in ('runout_cut', 'manual_cut', 'use_cut')          # far from the next planned cut: the exchange cuts itself
     def press(i):
         P.trigger_touch((i + 0.5) * inp.bar_width / inp.active, 450)
         st['pressed'].append((round(clock.t, 1), i + 1, job.swap and job.swap['stage']))
@@ -83,18 +88,29 @@ def run(kind):
             st['fan_back'] = (round(t, 1), round(pr['temp'], 1), pr['fan'])
         st['swap_c'] = list(job.swap_c)
         sw = job.swap
+        if 'use' in st and sw is None and 'segs_after' not in st:
+            st['segs_after'] = ([x[0] for x in job.segments], job.joints_made, job.cur)
         if PR.paused and sw and st['paused_at'] is None:
             st['paused_at'] = (round(t, 1), sw['stage'], round(PR.live_e))
         if st['paused_at'] and not PR.paused and st['resumed'] is None and job.swap is None:
             st['resumed'] = (round(t, 1), round(PR.live_e), round(pr['temp']))
+        if kind in ('park_use', 'park_merge') and st['at'] is None and job.splice_started is not None \
+                and job.cur == 1 and PR.live_e > 900.:
+            # a splice 2 -> 1 runs: input 2's spool ends just past its switch (the cut parks its rest)
+            st['at'] = round(PR.live_e)
+            st['segs_before'] = [x[0] for x in job.segments]
+            W.spool(1)['tail'] = ROD + 1.
+            return
         if sw is None:
+            if kind in ('park_use', 'park_merge'):
+                return
             # start the exchange once the print runs a while on input 1 (input 2 not feeding for 'manual')
             nj = job._next_joint()
             R = nj[0] - job._blade_c() if nj else 1e9
             if st['at'] is None and c.state == 'printing' and PR.live_e > 900. and job.cur == 0 and job.loaded \
                     and job.splice_started is None and (R > 180. or not far):
                 st['at'] = round(PR.live_e)
-                if kind in ('runout', 'skip', 'runout_cut'):
+                if kind in ('runout', 'skip', 'runout_cut', 'use_cut'):
                     s = W.spool(0)
                     s['tail'] = ROD + 1.                  # the spool's end just past the presence switch
                     if kind == 'skip':
@@ -109,6 +125,16 @@ def run(kind):
         if t - st['wait_from'] < 3.:
             return                                         # (the user reads the dialog)
         i = sw['input']
+        if kind in ('use_cut', 'park_use', 'park_merge') and sw['stage'] in ('eject_wait', 'load_wait') \
+                and 'use' not in st:
+            st['use'] = (round(t, 1), sw['stage'], i + 1, sw['cut'], job.splice_started is not None)
+            if kind == 'park_merge':
+                press(0)                                   # the input that feeds
+            else:
+                new_spool(2)
+                press(2)
+            st['wait_from'] = t
+            return
         if sw['stage'] == 'eject_wait':
             if kind == 'skip' and 'stuck' in st:
                 # the rest got stuck: the drive turns, nothing moves (taken out of the drive's reach)
@@ -149,17 +175,22 @@ def check(kind):
     cmds = [x[1] for x in log]
     assert 'M104 S150' in cmds and 'M109 S215' in cmds, cmds
     assert cmds.index('M104 S150') < len(cmds) - 1 - cmds[::-1].index('M109 S215')   # (reheated after the standby)
-    assert st['fan_full'] and st['fan_back'] and st['fan_back'][1] <= 153.5 and abs(st['fan_back'][2] - 0.5) < 0.01, \
-        (st['fan_full'], st['fan_back'])
+    # (fan back at standby; an exchange answered before the nozzle got there: back at the resume)
+    assert st['fan_full'] and st['fan_back'] and (st['fan_back'][1] <= 153.5 or 'use' in st) \
+        and abs(st['fan_back'][2] - 0.5) < 0.01, (st['fan_full'], st['fan_back'])
     assert any(x[1] == 'DIALOG' for x in log)
     # the exchange's joint (same colour, not in the plan) reaches the nozzle too: the planned ones without it
     sc = st.get('swap_c') or []
     arr = PR.arrivals
     PR.arrivals = [a for a in arr if not any(abs(a[0] - c) < 10. for c in sc)]
     print('    exchange joints %s, %d of %d arrivals' % (sc, len(PR.arrivals), len(arr)))
-    errs = g['arrival_errors']()
+    errs = g['arrival_errors']() if kind != 'park_merge' else []
+    g_errs[0] = errs
     print('    joints at the nozzle (E error): %s' % (' '.join('%+.1f' % e for e in errs),))
-    assert errs and max(abs(e) for e in errs) < 6., errs
+    if kind != 'park_merge':
+        assert errs and max(abs(e) for e in errs) < 6., errs
+    if kind in ('use_cut', 'park_use', 'park_merge'):
+        return check_use(kind, c, job, st, sc, arr)
     if kind in ('runout_cut', 'manual_cut'):
         assert 'splice_first' not in st['stages'], st['stages']
     if kind == 'manual_cut':
@@ -177,6 +208,37 @@ def check(kind):
         assert 'eject_failed' in st['stages'], st['stages']
     return st
 
-for kind in sys.argv[1:] or ('runout', 'runout_cut', 'manual', 'manual_cut', 'skip'):
+def check_use(kind, c, job, st, sc, arr):
+    print('    chosen: %s, substitutions %s' % (st.get('use'), job.subst))
+    assert st.get('use') and 'eject' not in st['stages'], st     # (the rest of the old filament stays)
+    if kind == 'use_cut':
+        assert st['use'][3] and job.subst == {0: 2}, (st['use'], job.subst)
+        assert len(sc) == 1 and 'splice' in st['stages'], (sc, st['stages'])
+        # every piece of input 1 after the exchange comes from input 3, input 3 feeds
+        segs, k0, cur = st['segs_after']
+        assert cur == 2 and segs[k0] == 2 and 0 not in segs[k0:] and 2 in segs[k0 + 1:], st['segs_after']
+        print('    pieces after the exchange: %s' % (''.join(str(x + 1) for x in segs[k0:]),))
+    else:
+        # requested right after the splice switch-over that cut input 2 (detected during it), no cut
+        assert not st['use'][3] and not st['use'][4] and st['use'][2] == 2, st['use']
+        assert not sc and 'cut' not in st['stages'] and 'splice' not in st['stages'], (sc, st['stages'])
+        want = 2 if kind == 'park_use' else 0
+        assert job.subst == {1: want}, job.subst
+        segs, k0, cur = st['segs_after']
+        assert 1 not in segs[k0 + 1:] and cur == 0, st['segs_after']
+        print('    pieces before %s, after %s' % (''.join(str(x + 1) for x in st['segs_before']),
+                                                ''.join(str(x + 1) for x in segs)))
+        if kind == 'park_merge':
+            assert len(segs) < len(st['segs_before']) and set(segs[k0:]) == {0}, st['segs_after']
+        else:
+            assert 2 in segs[k0 + 1:], st['segs_after']
+    errs = g_errs[0]
+    if kind != 'park_merge':
+        assert errs and max(abs(e) for e in errs) < 6., errs
+    return st
+
+g_errs = [None]
+for kind in sys.argv[1:] or ('runout', 'runout_cut', 'manual', 'manual_cut', 'skip', 'use_cut', 'park_use',
+                             'park_merge'):
     check(kind)
 print('swap test OK')

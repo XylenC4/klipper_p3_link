@@ -1005,8 +1005,13 @@ class Core:
         s = self.swap
         if sw and sw.get('n', 0) > self.swap_seen and (s is None or s['n'] != sw['n']):
             self.swap_seen = sw['n']
+            prev = s
             s = self.swap = {'n': sw['n'], 'input': sw['input'], 'paused': False, 'cooling': False, 'target': None,
                              'fan': None, 'shown': None, 'pause_seen': False}
+            if prev is not None and prev['paused']:
+                # the next exchange before this one has resumed (another input ran out): still paused at standby,
+                # the print temperature and fan of the first one are restored at the end
+                s.update((k, prev[k]) for k in ('paused', 'cooling', 'target', 'fan', 'pause_seen'))
             why = {'runout': 'input %d ran out', 'manual': 'input %d: exchange asked on the P3',
                    'missing': 'input %d has no filament'}.get(sw.get('reason'), 'input %d') % (sw['input'],)
             self._msg('P3: filament exchange: ' + why)
@@ -1029,8 +1034,9 @@ class Core:
                     s['pause_seen'] = False
                     self._printer(self.cfg['pause_cmd'])
                     self._error('P3: the filament exchange is not finished: printer paused again')
-            if (stage, sw.get('message')) != s['shown']:
-                s['shown'] = (stage, sw.get('message'))
+            key = (stage, sw.get('message'), sw.get('input'), tuple(sw.get('choices') or ()))
+            if key != s['shown']:
+                s['shown'] = key
                 self._swap_dialog(sw, s)
             return s['paused']
         # the P3 does not show it any more: finished, or gone with the job
@@ -1093,11 +1099,19 @@ class Core:
             r('prompt_button Taken out by hand|SPLICER_SWAP INPUT=%d ACTION=skip|secondary' % (n,))
         elif stage == 'load_wait':
             r('prompt_button Load the new filament|SPLICER_SWAP INPUT=%d ACTION=load|primary' % (n,))
+        if stage in ('eject_wait', 'eject_failed', 'load_wait') and sw.get('choices'):
+            # another input's filament takes input n's pieces from now on (or that input's number on the P3)
+            r('prompt_text Or use the filament of another input from now on:')
+            r('prompt_button_group_start')
+            for k in sw['choices']:
+                r('prompt_button Use input %d|SPLICER_SWAP INPUT=%d ACTION=use|info' % (k, k))
+            r('prompt_button_group_end')
         r('prompt_footer_button Close|RESPOND TYPE=command MSG=action:prompt_end|secondary')
         r('prompt_footer_button Cancel print|%s|error' % (self.cfg['cancel_cmd'],))
         r('prompt_show')
     def cmd_swap(self, inp=0, action=''):
-        # SPLICER_SWAP [INPUT=n] [ACTION=eject|skip|load]: without ACTION an exchange of INPUT starts
+        # SPLICER_SWAP [INPUT=n] [ACTION=eject|skip|load|use]: without ACTION an exchange of INPUT starts; use: INPUT
+        # takes the pieces of the input being exchanged from now on
         sw = self._job().get('swap')
         if not inp:
             if not sw:

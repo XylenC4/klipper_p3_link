@@ -220,3 +220,19 @@ cc.cfg['lead'] = 60.
 assert cc.first_short(pl) is None                       # a lead covers it
 print("  first piece:", m[:90], "...")
 print("first piece test OK")
+# filament exchange: a second one before the first has resumed (another input ran out) keeps the print temperature
+# and fan of the first: M109 to 215, not to the standby, at the end
+cx = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'})
+cx.state = 'printing'
+cx.pr.update(temp=215., target=215., fan=0.5, paused=False)
+def swj(n, stage, done=0):
+    return {'swap': {'n': n, 'input': n, 'reason': 'runout', 'stage': stage, 'message': 'x', 'choices': [3]},
+            'swap_done': done}
+assert cx._tick_swap(swj(1, 'eject_wait'), 0.) and cx.swap['target'] == 215.
+cx.pr.update(temp=150., target=150., paused=True)
+cx._tick_swap(swj(2, 'eject_wait', 1), 1.)
+assert cx.swap['n'] == 2 and cx.swap['paused'] and cx.swap['target'] == 215. and cx.swap['fan'] == 0.5, cx.swap
+cx.out_printer.clear()
+cx._tick_swap({'swap': None, 'swap_done': 2}, 2.)
+assert 'M109 S215' in cx.out_printer and not any(l.startswith('PAUSE') for l in cx.out_printer), cx.out_printer
+print('  exchange after exchange: back to 215 C, fan 0.5')

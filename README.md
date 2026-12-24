@@ -248,6 +248,14 @@ back), `SPLICER_COLOR_SEEN`.
   hand"), insert the new filament, load it (button or dialog). The P3 splices it on, the nozzle heats back
   (`M109`), the print resumes. A resume by hand before that pauses again. An input that does not feed is only
   ejected and loaded; its new filament is homed at its next splice.
+  **Another filament instead:** while the exchange waits (eject / load), press *another* input's number on the P3
+  screen (or *Use input N* in the dialog, `SPLICER_SWAP INPUT=N ACTION=use`): that input takes every piece of the
+  exchanged one from now on (also in plan parts sent later). After a cut its filament is homed and spliced on;
+  otherwise nothing moves (its next splice homes it). Choosing the input that feeds merges those pieces into it
+  (their joints go). The rest of the old filament stays in its input.
+  **Runout at a splice switch-over:** the presence switches of the inputs the plan still needs are watched through
+  a splice too. An input that ran out right at the switch-over (its park pulls the rest back over the switch) is
+  remembered and exchanged right after the splice, not only when it is needed again.
 - **Heartbeat** both ways: link lost → printer pauses after a timeout; the P3 idles safely (nothing heating).
 
 ## 8. User interface
