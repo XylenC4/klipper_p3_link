@@ -355,12 +355,17 @@ class Gcode:
     def register_command(s, *a, **k): pass
     def run_script_from_command(s, c):
         W.log.append(('gcode', c))
+        if c.startswith('CAM_HOME') and inp.lock and not inp.busy:
+            raise CmdErr("CAM_HOME: " + inp.lock)
         if c == 'CAM_HOME':
             if home1() or W.covers(H2): raise CmdErr("CAM_HOME: filament at home_1")
             cam.homed = True; cutter.homed = True
         elif c == 'CAM_HOME CUTTER=0':
             cam.homed = True                            # the cam alone: no path check, the cutter stays
-        elif c.startswith('CAM_SELECT'): W.sel = int(c.split('=')[1]) - 1
+        elif c.startswith('CAM_SELECT'):
+            # (p3_cam._job_check: while a job holds the path only its own calls, an input busy, move the cam)
+            if inp.lock and not inp.busy: raise CmdErr("CAM_SELECT: " + inp.lock)
+            W.sel = int(c.split('=')[1]) - 1
         elif c.startswith('INPUT_HOME'): inp.cmd_INPUT_HOME(G(INPUT=int(c.split('=')[1])))
         elif c.startswith('SET_PIN'):
             parts = dict(x.split('=') for x in c.split()[1:]); pin, v = parts['PIN'], float(parts['VALUE'])
