@@ -545,4 +545,4 @@ def report(name, segs):
         job.cal_sensor, len([x for x in job.events if x['used']]), min(CUT_LOOPS) if CUT_LOOPS else '-'))
     return errs, st
 
-random.seed(1)
+random.seed(int(os.environ.get("SIM_SEED", "1")))
