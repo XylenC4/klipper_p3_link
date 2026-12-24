@@ -14,6 +14,11 @@
 #     to home_1, the preparation starts over.
 #   prep_home: the first spool ends while it is fed to home_1 (homing fails, its switch free): the rest goes back
 #     out, the new filament is loaded to home_1, the preparation goes on (no job error).
+#   prep_flicker: as prep_enc, but the spool's end flickers at the switch lever (+-2 mm; P3 2026-12-24: 34 s of
+#     stop and go, the tail went past the ingoing gear, the rest could not be driven back): feeding waits for a
+#     steady switch, the tail stays at it.
+#   prep_park: the spool ends during the fast feed from the park position to home_1 (where it happened on the
+#     P3): the MCU stops that move on the switch releasing, the tail stays at the switch.
 #   prep_grip: as prep_back, but a joint is too close to the blade to pull the string back far enough -> the tip
 #     goes on to the load position, the exchange waits for the grip as in prep_load.
 import os, sys
@@ -42,9 +47,15 @@ def run(kind):
     PR, HOST, job, clock = g['PR'], g['HOST'], g['job'], g['clock']
     inp = P.inp
     ROD = -P.PARK - 40.
+    flick = {}
     def present(i):
-        return any(st['spool'] == i and st['tail'] <= ROD <= st['head'] for st in W.strands)
+        if i in flick:
+            for s_ in W.strands:
+                if s_['spool'] == i and ROD - 2. <= s_['tail'] <= ROD + 2.:
+                    return int(clock.t * 7.) % 3 != 0      # free 1/7 s of every 3/7 s
+        return any(s_['spool'] == i and s_['tail'] <= ROD <= s_['head'] for s_ in W.strands)
     inp.btn_rods = [P.Btn(lambda i=i: present(i)) for i in range(8)]
+    inp.rod_endstops = [P.EP(lambda i=i: present(i)) for i in range(8)]
     log = []
     ex = PR._exec
     def exec_(line, from_file):
@@ -71,12 +82,26 @@ def run(kind):
                 raise P.CmdErr("INPUT %d: home_1 not reached within 600 mm" % (i + 1,))
             return orig(i, *a, **k)
         job.inp._home1_edge = failing
+    if kind == 'prep_park':
+        orig_e = job.inp._edge_once
+        def edge(endstop, name, dist, speed, triggered):
+            if st['at'] is None and job.state == 'preparing' and job.cur is not None \
+                    and endstop is job.inp.rod_endstops[job.cur]:
+                st['at'] = (round(clock.t, 1), job.state, HOST.core.state, 0, 0)
+                W.spool(job.cur)['tail'] = ROD - 60.   # the end 60 mm before the switch: it passes it on the way
+            return orig_e(endstop, name, dist, speed, triggered)
+        job.inp._edge_once = edge
     def user(t):
         c = HOST.core
         c.pr.update(temp=215., target=215., fan=0.5)
         if not st['host_states'] or st['host_states'][-1] != c.state:
             st['host_states'].append(c.state)
         sw = job.swap
+        for s_ in W.strands:
+            if s_['spool'] is not None and s_['tail'] > -P.INF / 2:
+                if s_['tail'] - ROD > st.get('tail_past', -1e9):
+                    st['tail_past'] = s_['tail'] - ROD
+                    st['tail_when'] = (round(clock.t, 1), job.state, job.step, job.swap and job.swap['stage'], s_['spool'], round(s_['head'], 1), [(x['spool'], round(x['tail'],1), round(x['head'],1)) for x in W.strands])
         if not job.gripped and not job.loaded:
             st['free_max'] = max(st.get('free_max', -1e9), job.inp.encoder.get_position())
         if sw is not None and not job.gripped:
@@ -88,7 +113,7 @@ def run(kind):
             elif kind in ('prep_back', 'prep_grip'):
                 trig = (job.state == 'preparing' and job.step == 'push' and job.ref is not None
                         and job.load_out_job - 60. < job.inp.encoder.get_position() < job.load_out_job - 20.)
-            elif kind == 'prep_enc':
+            elif kind in ('prep_enc', 'prep_flicker'):
                 trig = job.state == 'preparing' and job.tip_at_encoder is None and job.cur is not None \
                     and job.inp.encoder.get_position() < 0.5 and job.step == 'feed'
             elif kind == 'prep_load':
@@ -101,7 +126,11 @@ def run(kind):
                 if kind == 'prep_grip':
                     saved['slack'] = job._swap_back_slack
                     job._swap_back_slack = lambda: 0.   # (a joint just ahead of the blade: no pulling back)
-                W.spool(job.cur)['tail'] = ROD + 1.
+                if kind == 'prep_flicker':
+                    flick[job.cur] = True
+                    W.spool(job.cur)['tail'] = ROD - 1.
+                else:
+                    W.spool(job.cur)['tail'] = ROD + 1.
             return
         if saved and job.gripped:
             job._swap_back_slack = saved.pop('slack')
@@ -157,9 +186,15 @@ def check(kind):
     assert c.state == 'done', (c.state, c.error, job.state, job.error, st)
     assert not W.errors, W.errors
     assert st['at'] and st.get('prep'), st
-    if kind in ('prep_enc', 'prep_home'):
+    # the spool's end never far past its switch (the ingoing gear must still hold it to drive it back); the cut
+    # kinds run on a host-stopped feed (flow_lead x speed, 10..75 mm here), unchanged: checked for the early kinds
+    if kind in ('prep_enc', 'prep_home', 'prep_flicker', 'prep_park'):
+        assert st.get('tail_past', -1e9) < 20., ('tail past the switch', st.get('tail_past'), st.get('tail_when'))
+    print('    tail at most %.1f mm past the switch' % st.get('tail_past', -1e9))
+    if kind in ('prep_enc', 'prep_home', 'prep_flicker', 'prep_park'):
         assert 'cut' not in st['stages'] and 'splice' not in st['stages'] and 'eject' in st['stages'] \
             and 'load' in st['stages'] and not job.swap_c, (st['stages'], job.swap_c)
+        assert 'eject_failed' not in st['stages'], st['msgs']
         print('    the whole string out, loaded again; print done')
         return
     assert 'cut' in st['stages'] and 'splice' in st['stages'] and 'eject_wait' in st['stages'], st['stages']
@@ -189,6 +224,6 @@ def check(kind):
     if kind == 'prep_back':
         assert any('back first' in (m or '') for m in st['msgs']), st['msgs']
 
-for kind in sys.argv[1:] or ('prep_home', 'prep_enc', 'prep_push', 'prep_back', 'prep_load', 'prep_grip'):
+for kind in sys.argv[1:] or ('prep_home', 'prep_park', 'prep_enc', 'prep_flicker', 'prep_push', 'prep_back', 'prep_load', 'prep_grip'):
     check(kind)
 print('swap prep test OK')
