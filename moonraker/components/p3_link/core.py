@@ -643,6 +643,7 @@ class Core:
         self._end_job()
     def _end_job(self):
         self._close_gone_prompt()
+        self._drop_swap()
         self.gone = False
         if self.cold_prompt:
             self.cold_prompt = False
@@ -1059,6 +1060,16 @@ class Core:
             return True
         self._msg('P3: filament exchange of input %d ended with the job' % (s['input'],))
         return False
+    def _drop_swap(self):
+        # the print stopped during an exchange: its dialog goes (its buttons would ask a P3 that no longer
+        # exchanges), the fan back if it still cooled to the standby
+        s, self.swap = self.swap, None
+        if s is None:
+            return
+        self._printer('RESPOND TYPE=command MSG="action:prompt_end"')
+        if s['cooling']:
+            self._swap_fan(s['fan'])
+        self._msg('P3: filament exchange of input %d ended with the print' % (s['input'],))
     def _swap_pause(self, s):
         s['paused'] = True
         s['target'] = self.pr.get('target')

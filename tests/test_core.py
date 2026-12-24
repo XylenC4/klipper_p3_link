@@ -236,3 +236,15 @@ cx.out_printer.clear()
 cx._tick_swap({'swap': None, 'swap_done': 2}, 2.)
 assert 'M109 S215' in cx.out_printer and not any(l.startswith('PAUSE') for l in cx.out_printer), cx.out_printer
 print('  exchange after exchange: back to 215 C, fan 0.5')
+# a print cancelled during an exchange: the exchange dialog closes (its buttons would ask a P3 without exchange)
+cy = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'})
+cy.state = 'printing'
+cy.pr.update(temp=215., target=215., fan=0.5, paused=False)
+cy._tick_swap({'swap': {'n': 1, 'input': 3, 'reason': 'runout', 'stage': 'eject_wait', 'message': 'x',
+                        'choices': []}, 'swap_done': 0}, 0.)
+assert cy.swap and cy.swap['paused']
+cy.out_printer.clear()
+cy._end_job()
+assert cy.swap is None and 'RESPOND TYPE=command MSG="action:prompt_end"' in cy.out_printer, cy.out_printer
+assert any(l.startswith('M106') for l in cy.out_printer), cy.out_printer
+print('  cancel during an exchange: dialog closed, fan back')
