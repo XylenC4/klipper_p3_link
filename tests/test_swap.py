@@ -175,6 +175,11 @@ def check(kind):
     cmds = [x[1] for x in log]
     assert 'M104 S150' in cmds and 'M109 S215' in cmds, cmds
     assert cmds.index('M104 S150') < len(cmds) - 1 - cmds[::-1].index('M109 S215')   # (reheated after the standby)
+    # (heats back while the P3 loads / splices the new filament: M104 to the print temperature before the M109)
+    i150 = cmds.index('M104 S150')
+    if 'load' in st['stages'] or 'splice' in st['stages']:
+        assert 'M104 S215' in cmds[i150:len(cmds) - 1 - cmds[::-1].index('M109 S215')], cmds
+        print('    heated back during %s' % ('load' if 'load' in st['stages'] else 'splice'))
     # (fan back at standby; an exchange answered before the nozzle got there: back at the resume)
     assert st['fan_full'] and st['fan_back'] and (st['fan_back'][1] <= 153.5 or 'use' in st) \
         and abs(st['fan_back'][2] - 0.5) < 0.01, (st['fan_full'], st['fan_back'])

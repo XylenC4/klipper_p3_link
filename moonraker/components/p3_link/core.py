@@ -99,7 +99,8 @@ DEFAULTS = {
     # filament exchange on the P3 while printing (a spool ran out, or an input button pressed): once the P3 has cut (or
     # at once when it does not need to), the print pauses (pause_cmd parks), the nozzle goes to swap_standby_temp
     # (never up), the part fan runs at swap_fan_speed until the nozzle is within swap_standby_margin of it, then back to
-    # where it was; when the P3 has spliced the new filament on: the nozzle back to its temperature (M109), RESUME
+    # where it was; once the new filament is in (the P3 loads / splices it): the nozzle heats back meanwhile (M104),
+    # when the P3 has spliced it on: M109 (waits for the rest), RESUME
     'swap_standby_temp': 150., 'swap_fan_speed': 1.0, 'swap_standby_margin': 3.,
     # Klipper's idle_timeout also runs while paused (heaters and motors off: the print cannot resume): this long during
     # the exchange, then the printer's own [idle_timeout] again (0: left as it is)
@@ -1013,6 +1014,9 @@ class Core:
                 # the next exchange before this one has resumed (another input ran out): still paused at standby,
                 # the print temperature and fan of the first one are restored at the end
                 s.update((k, prev[k]) for k in ('paused', 'cooling', 'target', 'fan', 'pause_seen'))
+                if prev.get('reheat'):
+                    # (the first one heated back already: the standby again until this one's filament is in)
+                    self._printer('M104 S%.0f' % (min(self.cfg['swap_standby_temp'], prev['target'] or 1e9),))
             why = {'runout': 'input %d ran out', 'manual': 'input %d: exchange asked on the P3',
                    'missing': 'input %d has no filament'}.get(sw.get('reason'), 'input %d') % (sw['input'],)
             self._msg('P3: filament exchange: ' + why)
@@ -1031,6 +1035,17 @@ class Core:
                 if s['cooling'] and temp is not None and temp <= self.cfg['swap_standby_temp'] + self.cfg['swap_standby_margin']:
                     s['cooling'] = False
                     self._swap_fan(s['fan'])
+                if stage in ('load', 'splice') and not s.get('reheat') and s['target'] \
+                        and s['target'] > self.cfg['swap_standby_temp']:
+                    # the new filament is in: the nozzle heats back while the P3 loads and splices (from the standby
+                    # that took ~100 s after the splice, P3 2026-12-24: looked like the print would not go on)
+                    s['reheat'] = True
+                    if s['cooling']:
+                        s['cooling'] = False
+                        self._swap_fan(s['fan'])
+                    self._printer('M104 S%.0f' % (s['target'],))
+                    self._msg('P3: new filament on input %d: the nozzle heats back to %.0f C meanwhile'
+                              % (s['input'], s['target']))
                 if self.pr.get('paused'):
                     s['pause_seen'] = True
                 elif s['pause_seen']:
@@ -1054,6 +1069,10 @@ class Core:
             if s['paused']:
                 t = s['target']
                 if t:
+                    temp = self.pr.get('temp')
+                    if temp is not None and temp < t - 2.:
+                        self._msg('P3: input %d exchanged: waiting for the nozzle (%.0f -> %.0f C), then the print'
+                                  ' resumes by itself' % (s['input'], temp, t))
                     self._printer('M109 S%.0f' % (t,))
                 self._msg('P3: input %d exchanged: resuming' % (s['input'],))
                 self.paused_by_p3 = True

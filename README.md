@@ -245,8 +245,8 @@ back), `SPLICER_COLOR_SEEN`.
   (or makes a planned splice that is close first); then the print pauses (`pause_cmd` parks), the nozzle goes to
   `swap_standby_temp` (150 °C) with the part fan at `swap_fan_speed` until it is there, then the fan as before. A
   dialog follows the P3: eject the rest (the input's button or the dialog; failed: try again or "taken out by
-  hand"), insert the new filament, load it (button or dialog). The P3 splices it on, the nozzle heats back
-  (`M109`), the print resumes. A resume by hand before that pauses again. An input that does not feed is only
+  hand"), insert the new filament, load it (button or dialog). The nozzle heats back while the P3 loads and splices it
+  (`M104`); once spliced on, `M109` waits for the rest and the print resumes by itself. A resume by hand before that pauses again. An input that does not feed is only
   ejected and loaded; its new filament is homed at its next splice.
   **Another filament instead:** while the exchange waits (eject / load), press *another* input's number on the P3
   screen (or *Use input N* in the dialog, `SPLICER_SWAP INPUT=N ACTION=use`): that input takes every piece of the
