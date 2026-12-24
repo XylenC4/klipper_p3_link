@@ -9,6 +9,11 @@
 #   prep_load: the spool ends while the tip waits at the load position (the printer is taking it in: never pulled
 #     back there) -> the exchange waits until the extruder holds the filament, then makes room through the loading
 #     moves like while printing (still before the print: no pause).
+#   prep_enc: the spool ends right at the start, the tip not yet in the outgoing drive (the case on the P3
+#     2026-12-24: "encoder did not turn"): no cut, the whole string back out of the input, the new filament loaded
+#     to home_1, the preparation starts over.
+#   prep_home: the first spool ends while it is fed to home_1 (homing fails, its switch free): the rest goes back
+#     out, the new filament is loaded to home_1, the preparation goes on (no job error).
 #   prep_grip: as prep_back, but a joint is too close to the blade to pull the string back far enough -> the tip
 #     goes on to the load position, the exchange waits for the grip as in prep_load.
 import os, sys
@@ -29,6 +34,7 @@ def run(kind):
     # (prep_load / prep_grip: one long first piece, the next joint far behind the blade at the load position)
     # (prep_load / prep_grip: one colour, like a print whose spool is nearly empty: no planned joint near)
     seqs = [[0], [0], [0], [0, 1], [1], [1, 0], [0], [0], [0, 1], [1]] if kind == 'prep_push' else [[0]]
+    far_ok = kind == 'prep_enc'
     lines, truth = generate(seqs, layers=50, e_per_layer=60.)
     store = {}
     g['calibrate'](store, a_true=1.01, step=2., late=0.)
@@ -56,6 +62,15 @@ def run(kind):
             W.strands.remove(s)
         W.strands.append({'tail': -P.INF, 'head': ROD + 30., 'spool': i, 'joints': [], 'hot': 0.})
     saved = {}
+    if kind == 'prep_home':
+        orig = job.inp._home1_edge
+        def failing(i, *a, **k):
+            if st['at'] is None and job.cur == i:
+                st['at'] = (round(clock.t, 1), job.state, HOST.core.state, 0, 0)
+                W.spool(i)['tail'] = ROD + 1.          # the end passes the switch, home_1 is not reached
+                raise P.CmdErr("INPUT %d: home_1 not reached within 600 mm" % (i + 1,))
+            return orig(i, *a, **k)
+        job.inp._home1_edge = failing
     def user(t):
         c = HOST.core
         c.pr.update(temp=215., target=215., fan=0.5)
@@ -73,10 +88,13 @@ def run(kind):
             elif kind in ('prep_back', 'prep_grip'):
                 trig = (job.state == 'preparing' and job.step == 'push' and job.ref is not None
                         and job.load_out_job - 60. < job.inp.encoder.get_position() < job.load_out_job - 20.)
+            elif kind == 'prep_enc':
+                trig = job.state == 'preparing' and job.tip_at_encoder is None and job.cur is not None \
+                    and job.inp.encoder.get_position() < 0.5 and job.step == 'feed'
             elif kind == 'prep_load':
                 trig = job.state == 'loading' and not job.gripped and c.state == 'loading'
             nj = job._next_joint()
-            far = (nj[0] - job._blade_c() if nj else 1e9) > 180. and job.splice_started is None
+            far = ((nj[0] - job._blade_c() if nj else 1e9) > 180. or far_ok) and job.splice_started is None
             if trig and far:
                 st['at'] = (round(t, 1), job.state, c.state, round(job._enc()), len(job.joint_c))
                 st['enc0'] = job._enc()
@@ -139,6 +157,11 @@ def check(kind):
     assert c.state == 'done', (c.state, c.error, job.state, job.error, st)
     assert not W.errors, W.errors
     assert st['at'] and st.get('prep'), st
+    if kind in ('prep_enc', 'prep_home'):
+        assert 'cut' not in st['stages'] and 'splice' not in st['stages'] and 'eject' in st['stages'] \
+            and 'load' in st['stages'] and not job.swap_c, (st['stages'], job.swap_c)
+        print('    the whole string out, loaded again; print done')
+        return
     assert 'cut' in st['stages'] and 'splice' in st['stages'] and 'eject_wait' in st['stages'], st['stages']
     cmds = [x[1] for x in log]
     gears = c.store['to_extruder']
@@ -166,6 +189,6 @@ def check(kind):
     if kind == 'prep_back':
         assert any('back first' in (m or '') for m in st['msgs']), st['msgs']
 
-for kind in sys.argv[1:] or ('prep_push', 'prep_back', 'prep_load', 'prep_grip'):
+for kind in sys.argv[1:] or ('prep_home', 'prep_enc', 'prep_push', 'prep_back', 'prep_load', 'prep_grip'):
     check(kind)
 print('swap prep test OK')
