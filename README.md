@@ -256,6 +256,10 @@ back), `SPLICER_COLOR_SEEN`.
   **Runout at a splice switch-over:** the presence switches of the inputs the plan still needs are watched through
   a splice too. An input that ran out right at the switch-over (its park pulls the rest back over the switch) is
   remembered and exchanged right after the splice, not only when it is needed again.
+  **Runout during the preparation** (before the print starts): detected too. The printer already waits in
+  `SPLICER_PRINT_START`, so only the dialog appears (no pause, no standby); the P3 exchanges the spool, then the
+  preparation and the loading go on. A free tip near the extruder is pulled back first so the splice cannot push
+  it past the gears; once the printer is taking the tip in, the exchange waits until the extruder holds it.
 - **Heartbeat** both ways: link lost → printer pauses after a timeout; the P3 idles safely (nothing heating).
 
 ## 8. User interface

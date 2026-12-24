@@ -1019,6 +1019,9 @@ class Core:
         if s is None:
             return False
         if sw and sw.get('n') == s['n']:
+            if s.get('prep'):
+                s['prep'] = False               # (began in the preparation, the print runs now: paused as usual)
+                s['shown'] = None
             stage = sw.get('stage')
             # (start / room / splice_first: the P3 still needs the printer to use filament: it prints on)
             if not s['paused'] and stage not in ('start', 'room', 'splice_first'):
@@ -1070,6 +1073,32 @@ class Core:
         if s['cooling']:
             self._swap_fan(s['fan'])
         self._msg('P3: filament exchange of input %d ended with the print' % (s['input'],))
+    def _tick_swap_prep(self, j):
+        # an exchange in the preparation (the printer waits in SPLICER_PRINT_START or loads): only the dialog, no
+        # pause, no standby, no resume. True while one runs
+        sw, s = j.get('swap'), self.swap
+        if sw and sw.get('prep'):
+            if s is None or s['n'] != sw['n']:
+                self.swap_seen = max(self.swap_seen, sw['n'])
+                s = self.swap = {'n': sw['n'], 'input': sw['input'], 'paused': False, 'cooling': False, 'target': None,
+                                 'fan': None, 'shown': None, 'pause_seen': False, 'prep': True}
+                why = {'runout': 'input %d ran out', 'missing': 'input %d has no filament'}.get(
+                    sw.get('reason'), 'input %d') % (sw['input'],)
+                self._msg('P3: filament exchange during the preparation: ' + why)
+            key = (sw.get('stage'), sw.get('message'), sw.get('input'), tuple(sw.get('choices') or ()),
+                   bool(sw.get('wait_grip')))
+            if key != s['shown']:
+                s['shown'] = key
+                self._swap_dialog(sw, s)
+            return True
+        if s is not None and s.get('prep'):
+            self.swap = None
+            self._printer('RESPOND TYPE=command MSG="action:prompt_end"')
+            if (j.get('swap_done') or 0) >= s['n']:
+                self._msg('P3: input %d exchanged, the preparation goes on' % (s['input'],))
+            else:
+                self._msg('P3: filament exchange of input %d ended with the job' % (s['input'],))
+        return False
     def _swap_pause(self, s):
         s['paused'] = True
         s['target'] = self.pr.get('target')
@@ -1098,7 +1127,10 @@ class Core:
         r('prompt_end')
         r('prompt_begin P3: filament exchange (input %d)' % (n,))
         r('prompt_text ' + txt)
-        if s['paused']:
+        if s.get('prep'):
+            r('prompt_text The print has not started: the printer waits for the P3. %sButtons here or input %d on the P3'
+              ' screen.' % ('The P3 goes on once the extruder holds the filament. ' if sw.get('wait_grip') else '', n))
+        elif s['paused']:
             r('prompt_text The print is paused, the nozzle waits at %.0f C. Buttons here or input %d on the P3 screen.'
               % (min(self.cfg['swap_standby_temp'], s['target'] or 1e9), n))
         else:
@@ -1312,6 +1344,11 @@ class Core:
             return 'the extruder takes the filament again'
         raise RuntimeError('unknown request %s' % (action,))
     def _tick_prepare(self, now):
+        j = self._job()
+        if self._tick_swap_prep(j) and not ((j.get('swap') or {}).get('wait_grip') and j.get('state') == 'loading'):
+            # (an exchange that waits for the extruder's grip: the loading goes on)
+            self.load_ready = None
+            return
         if self._job().get('state') != 'loading':
             return
         tgt = self.pr.get('target')
@@ -1380,6 +1417,12 @@ class Core:
             return 1e9
         return usable / max(rate - 0.9 * feed, 0.1)
     def _tick_loading(self, now):
+        j = self._job()
+        if self._tick_swap_prep(j):
+            # (an exchange from the load position waits for the grip: the gear entry goes on)
+            sw = j.get('swap') or {}
+            if self.load.get('phase') != 'gears' and sw.get('stage') not in ('start', 'room', 'splice_first'):
+                return                                   # the P3 cuts / waits for the user: the extruder stands
         ld = self.load
         cmd_e = self.pr.get('cmd_e', 0.)
         live_e = self.pr.get('live_e', 0.)
