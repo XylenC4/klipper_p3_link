@@ -107,6 +107,11 @@ DEFAULTS = {
     # if the buffer gets down to swap_reserve mm of usable filament first (or the P3 says it is empty). 'pause': always
     # the pause
     'swap_mode': 'slow', 'swap_speed': 0.10, 'swap_reserve': 15.,
+    # swap_match 1: a runout while printing goes on with another input of the same colour (the print file's
+    # filament_colour, every slicer slot) and material (filament_type) that has filament, at once, as "use another
+    # input" (it takes all remaining pieces of the empty one); the slicer's slots have to match the spools on the P3.
+    # No such input: the usual exchange. 0 (default): off
+    'swap_match': 0,
     # Klipper's idle_timeout also runs while paused (heaters and motors off: the print cannot resume): this long during
     # the exchange, then the printer's own [idle_timeout] again (0: left as it is)
     'swap_idle_timeout': 3600.,
@@ -1073,6 +1078,15 @@ class Core:
                     s['pause_seen'] = False
                     self._printer(self.cfg['pause_cmd'])
                     self._error('P3: the filament exchange is not finished: printer paused again')
+            if (self.cfg['swap_match'] and sw.get('reason') == 'runout' and stage in ('eject_wait', 'load_wait')
+                    and not s.get('matched')):
+                s['matched'] = True
+                m = self._swap_match(sw['input'], j)
+                if m is not None:
+                    self._msg('P3: input %d ran out: input %d has the same filament (%s %s), it goes on with that'
+                              % (sw['input'], m, self.plan['colours'].get(m), self.plan['materials'].get(m, '')))
+                    self._p3('JOB_SWAP INPUT=%d ACTION=use' % (m,))
+                    s['use'] = m
             key = (stage, sw.get('message'), sw.get('input'), tuple(sw.get('choices') or ()))
             if key != s['shown']:
                 s['shown'] = key
@@ -1083,7 +1097,7 @@ class Core:
         if self.swap_factor is not None:
             self.swap_factor = None
             if not s['paused']:
-                self._msg('P3: input %d spliced on: full speed again' % (s['input'],))
+                self._msg('P3: input %d spliced on: full speed again' % (s.get('use') or s['input'],))
         self._printer('RESPOND TYPE=command MSG="action:prompt_end"')
         if s['cooling']:
             self._swap_fan(s['fan'])
@@ -1106,6 +1120,24 @@ class Core:
             return True
         self._msg('P3: filament exchange of input %d ended with the job' % (s['input'],))
         return False
+    def _swap_match(self, i, j):
+        # another input with the colour and material of input i (the print file's slots), filament at its switch
+        # (P3 status 'present'; an older P3 without it: the P3 refuses an empty one itself)
+        plan = self.plan or {}
+        cols, mats = plan.get('colours') or {}, plan.get('materials') or {}
+        c, m = cols.get(i), (mats.get(i) or '').upper()
+        if not c:
+            return None
+        present = j.get('present')
+        for k in sorted(cols):
+            if k == i or cols[k] != c or (mats.get(k) or '').upper() != m:
+                continue
+            if present is not None and k not in present:
+                continue
+            if k > int(self.cfg['inputs']) or (j.get('active') and k > j['active']):
+                continue
+            return k
+        return None
     def _drop_swap(self):
         # the print stopped during an exchange: its dialog goes (its buttons would ask a P3 that no longer
         # exchanges), the fan back if it still cooled to the standby

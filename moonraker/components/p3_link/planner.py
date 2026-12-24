@@ -185,14 +185,21 @@ class Planner:
         for s in merged:
             if s[1] <= 0:
                 raise PlanError("segment of input %d has %.1f mm (splice_offset too large?)" % (s[0], s[1]))
-        mats = {}
+        mats, cols = {}, {}
         for t, name in materials.items():
             try:
                 mats[self.input_of(t)] = name
             except PlanError:
                 pass
+        for t, c in (info.get('colours') or {}).items():
+            try:
+                i = self.input_of(t)
+            except PlanError:
+                continue
+            if re.match(r'^#[0-9A-F]{6}([0-9A-F]{2})?$', c):
+                cols.setdefault(i, c[:7])
         return {'segments': [[s[0], round(s[1], 2)] for s in merged], 'total': round(used, 2),
-                'rates': [round(r, 3) for r in mrates], 'materials': mats, 'marker': has_marker,
+                'rates': [round(r, 3) for r in mrates], 'materials': mats, 'colours': cols, 'marker': has_marker,
                 'extrusions': moves, 'changes': [[round(e, 3), t] for e, t in changes], 'first_tool': first_tool,
                 'peaks': [round(p, 3) for p in peaks],
                 'diameters': info.get('diameters', {}), 'first_layer': info.get('first_layer')}
@@ -214,6 +221,10 @@ class Planner:
                 except ValueError:
                     pass
             info['diameters'] = d
+        m = re.match(r'^\s*;\s*filament_colou?r\s*=\s*(.+)$', raw)
+        if m and 'colours' not in info:
+            # every slot of the slicer's printer profile, used or not (PrusaSlicer); '' = none set
+            info['colours'] = dict((t, c.strip().upper()) for t, c in enumerate(m.group(1).strip().split(';')))
         m = re.match(r'^\s*;\s*first_layer_height\s*=\s*([\d.]+)\s*$', raw)
         if m and 'first_layer' not in info:
             info['first_layer'] = float(m.group(1))

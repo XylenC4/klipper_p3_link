@@ -253,6 +253,11 @@ back), `SPLICER_COLOR_SEEN`.
   new filament loads by itself 2 s after it is inserted (`[p3_job] swap_auto`), the P3 splices it on and the
   speed goes back. Only if the buffer gets down to `swap_reserve` (15 mm usable) first, the pause above follows.
   `swap_mode: pause` always pauses.
+  `swap_match: 1` (off by default): when an input runs out while printing, the link looks in the print file's
+  slots (`filament_colour` and `filament_type`; PrusaSlicer writes all of them, used or not) for another input with
+  the same colour and material that has filament at its switch, and goes on with it at once ("use another input":
+  it takes all remaining pieces of the empty one, no user needed). The slicer's slots have to match the spools on
+  the P3 (the P3 cannot see colours). No such input: the usual exchange.
   **Another filament instead:** while the exchange waits (eject / load), press *another* input's number on the P3
   screen (or *Use input N* in the dialog, `SPLICER_SWAP INPUT=N ACTION=use`): that input takes every piece of the
   exchanged one from now on (also in plan parts sent later). After a cut its filament is homed and spliced on;

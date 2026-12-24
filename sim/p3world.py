@@ -470,7 +470,7 @@ class G:
     def get_int(s, k, d=None, minval=None, maxval=None):
         v = s.kw.get(k, d)
         if v is None or (minval is not None and v < minval) or (maxval is not None and v > maxval): raise CmdErr('%s range' % k)
-        return v
+        return int(v)
     def get(s, k, d=None):
         v = s.kw.get(k, d)
         if v is None: raise CmdErr('missing %s' % k)
