@@ -257,7 +257,10 @@ back), `SPLICER_COLOR_SEEN`.
   slots (`filament_colour` and `filament_type`; PrusaSlicer writes all of them, used or not) for another input with
   the same colour and material that has filament at its switch, and goes on with it at once ("use another input":
   it takes all remaining pieces of the empty one, no user needed). The slicer's slots have to match the spools on
-  the P3 (the P3 cannot see colours). No such input: the usual exchange.
+  the P3 (the P3 cannot see colours). No such input: the usual exchange. At the print start the printer (dialog)
+  and the P3 screen show which inputs stand in for which (inputs of the same filament without filament at their
+  switch are listed, not used): **Acknowledge** loads them to their park positions while the P3 prepares,
+  **Abort** cancels the print (`SPLICER_SWAP ACTION=match_ok|match_abort`).
   **Another filament instead:** while the exchange waits (eject / load), press *another* input's number on the P3
   screen (or *Use input N* in the dialog, `SPLICER_SWAP INPUT=N ACTION=use`): that input takes every piece of the
   exchanged one from now on (also in plan parts sent later). After a cut its filament is homed and spliced on;

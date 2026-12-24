@@ -18,7 +18,10 @@
 #     (standby, reheat, RESUME) after all.
 #   slow_match: as slow_cut with swap_match 1: input 3 has the colour and material of input 1 in the file's slots
 #     (input 2 the same colour, another material): when input 1 runs out the link takes input 3 at once (no user):
-#     it takes input 1's pieces, the print goes on.
+#     it takes input 1's pieces, the print goes on. At the print start the link asks (printer dialog + P3 screen):
+#     input 1 -> input 3 (input 2: other material, input 4: same filament, no filament at its switch); answered on
+#     the P3 screen (Acknowledge): the P3 homes input 3 while it prepares.
+#   match_abort: the same question answered with Abort: the print is cancelled, the P3 starts no job.
 #   park_use / park_merge: input 2's spool ends while it is cut and parked at a splice switch-over (runout detection
 #     through the splice): the exchange starts right after the splice, no cut; the user chooses input 3 (a new
 #     spool: its next splice homes it) or input 1, the one feeding (input 2's pieces merge into it: those joints go).
@@ -39,12 +42,12 @@ def run(kind):
     g = world()
     P, W = g['P'], g['P'].W
     lines, truth = generate([[0], [0], [0], [0, 1], [1], [1, 0], [0], [0], [0, 1], [1]], layers=50, e_per_layer=60.)
-    lines = list(lines) + ['; filament_colour = #1a1a1a;#1A1A1A;#1A1A1A;#FFFFFF',
+    lines = list(lines) + ['; filament_colour = #1a1a1a;#1A1A1A;#1A1A1A;#1a1a1a',
                            '; filament_type = PLA;PETG;PLA;PLA']
     store = {}
     g['calibrate'](store, a_true=1.01, step=2., late=0.)
     slow = kind.startswith('slow')
-    cfg = {} if kind == 'slow_cut' else {'swap_match': 1} if kind == 'slow_match' else {'swap_reserve': 90.} if kind == 'slow_low' else {'swap_mode': 'pause'}
+    cfg = {} if kind == 'slow_cut' else {'swap_match': 1} if kind in ('slow_match', 'match_abort') else {'swap_reserve': 90.} if kind == 'slow_low' else {'swap_mode': 'pause'}
     drv = g['setup'](lines, a_true=1.01, store=store, cfg=cfg, scale=None)
     PR, HOST, job, clock = g['PR'], g['HOST'], g['job'], g['clock']
     job.swap_auto = slow
@@ -71,6 +74,8 @@ def run(kind):
                 pr['fan'] = 0.
             if not from_file:
                 return
+        if w and w[0] == 'CANCEL_PRINT':
+            pr['log'].append((round(clock.t, 1), 'CANCEL', None, PR.paused))
         if w and w[0] == 'M220':
             pr.setdefault('speed', []).append((round(clock.t, 1), int(float(w[1][1:])), job.swap and job.swap['stage']))
         if up.startswith('RESPOND') and 'ACTION:PROMPT_BEGIN' in up:
@@ -91,6 +96,16 @@ def run(kind):
     last = [0.]
     def user(t):
         c = HOST.core
+        if c.state == 'match_ask' and 'asked' not in st:
+            st.setdefault('ask_seen', t)
+            if t - st['ask_seen'] < 3.:
+                return                                     # (the user reads it)
+            st['asked'] = (round(t, 1), job.state, job.match_ask, any(x[1] == 'DIALOG' for x in pr['log']))
+            # answered on the P3 screen (its request reaches the link)
+            job.cmd_JOB_REQUEST(P.G(ACTION='match_abort' if kind == 'match_abort' else 'match_ok'))
+            return
+        if 'asked' in st and 'spares' not in st and job.state == 'loading':
+            st['spares'] = (list(job.spares), [i + 1 for i in range(4) if job.inp.inputs[i]['homed']])
         # nozzle: 2 C/s towards the target, 4 C/s down with the fan full
         dt, last[0] = t - last[0], t
         if pr['temp'] > pr['target']:
@@ -185,12 +200,20 @@ def run(kind):
             st['wait_from'] = t
     drv.user = user
     g['P'].SIM_LIMIT[0] = clock.t + 60000.
-    g['run_until'](lambda: HOST.core.state in ('done', 'error', 'cancelled'), 60000)
+    g['run_until'](lambda: HOST.core.state in ('done', 'error', 'cancelled') or (
+        kind == 'match_abort' and 'asked' in st and HOST.core.state == 'idle'), 60000)
     return g, HOST.core, job, PR, st, pr
 
 def check(kind):
     g, c, job, PR, st, pr = run(kind)
     W = g['P'].W
+    if kind == 'match_abort':
+        print('  %s: asked %s' % (kind, st.get('asked')))
+        cancel = [x for x in pr['log'] if x[1] == 'CANCEL']
+        print('    link %s, P3 job %s, P3 question %s, cancel sent %s' % (c.state, job.state, job.match_ask, cancel))
+        assert st.get('asked') and st['asked'][2] and c.state == 'idle' and job.state == 'idle' \
+            and not job.match_ask and cancel and not PR.arrivals, (c.state, job.state, job.match_ask, cancel)
+        return st
     assert c.state == 'done', (c.state, c.error, job.state, job.error, st)
     assert not W.errors, W.errors
     assert job.swap is None
@@ -263,6 +286,12 @@ def check_slow(kind, g, c, job, PR, st, pr):
     else:
         assert st['paused_at'] and st['resumed'] and abs(st['resumed'][2] - PRINT_T) < 1., (st['paused_at'], st['resumed'])
     if kind == 'slow_match':
+        print('    asked %s' % (st.get('asked'),))
+        print('    spares %s (homed inputs %s)' % st.get('spares', (None, None)))
+        a = st.get('asked')
+        assert a and a[1] == 'idle' and a[3] and a[2]['rows'] == [{'input': 1, 'colour': '#1A1A1A', 'material': 'PLA',
+                                                                    'with': [3]}] and a[2]['empty'] == [4], a
+        assert st.get('spares') and st['spares'][0] == [2] and 3 in st['spares'][1], st.get('spares')
         print('    substitutions %s, link: %s' % (job.subst, [m for t, m in g['HOST'].log if 'same filament' in m]))
         assert job.subst == {0: 2} and 'user_needed' not in st, (job.subst, st.get('user_needed'))
     sc = st.get('swap_c') or []
@@ -303,7 +332,7 @@ def check_use(kind, c, job, st, sc, arr):
     return st
 
 g_errs = [None]
-for kind in sys.argv[1:] or ('slow_cut', 'slow_low', 'slow_match', 'runout', 'runout_cut', 'manual', 'manual_cut', 'skip', 'use_cut', 'park_use',
+for kind in sys.argv[1:] or ('slow_cut', 'slow_low', 'slow_match', 'match_abort', 'runout', 'runout_cut', 'manual', 'manual_cut', 'skip', 'use_cut', 'park_use',
                              'park_merge'):
     check(kind)
 print('swap test OK')

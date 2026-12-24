@@ -34,13 +34,15 @@ _WORD = re.compile(r'([A-Za-z])\s*([-+]?(?:\d+\.?\d*|\.\d+))')
 def parse_cmd(line):
     import shlex
     parts = shlex.split(line)          # like Klipper's extended commands (MSG="two words")
-    kw = {}
+    kw, raw = {}, {}
     for p in parts[1:]:
         k, v = p.split('=', 1)
+        raw[k] = v                     # (Klipper's gcmd.get(): the text as sent)
         try:
             kw[k] = float(v)
         except ValueError:
             kw[k] = v
+    kw['__raw__'] = raw
     return parts[0], kw
 
 class Printer:

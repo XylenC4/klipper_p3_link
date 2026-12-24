@@ -472,6 +472,8 @@ class G:
         if v is None or (minval is not None and v < minval) or (maxval is not None and v > maxval): raise CmdErr('%s range' % k)
         return int(v)
     def get(s, k, d=None):
+        raw = s.kw.get('__raw__') or {}
+        if k in raw: return raw[k]
         v = s.kw.get(k, d)
         if v is None: raise CmdErr('missing %s' % k)
         return str(v)

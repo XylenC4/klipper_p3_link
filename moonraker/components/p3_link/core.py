@@ -110,7 +110,9 @@ DEFAULTS = {
     # swap_match 1: a runout while printing goes on with another input of the same colour (the print file's
     # filament_colour, every slicer slot) and material (filament_type) that has filament, at once, as "use another
     # input" (it takes all remaining pieces of the empty one); the slicer's slots have to match the spools on the P3.
-    # No such input: the usual exchange. 0 (default): off
+    # At the print start the printer and the P3 screen show which inputs stand in for which: Acknowledge (the P3 loads
+    # them to their park positions while it prepares) or Abort (the print is cancelled). No such input: the usual
+    # exchange. 0 (default): off
     'swap_match': 0,
     # Klipper's idle_timeout also runs while paused (heaters and motors off: the print cannot resume): this long during
     # the exchange, then the printer's own [idle_timeout] again (0: left as it is)
@@ -157,6 +159,8 @@ class Core:
         self.start_t = None         # SPLICER_PRINT_START time
         self.start_sig = None       # (JOB_START line, segments) of the job the P3 prepares
         self.job_file = ''          # its print file
+        self.spares = {}            # swap_match, acknowledged: {used input: [inputs of the same filament]}
+        self.match_pending = None   # (path, now) while the print start waits for the swap_match answer
         self.gone = False           # the print stopped before it started; the P3 keeps the job
         self.gone_prompt = False    # 'restart or cancel' dialog shown
         self.load_ready = None          # P3 ready and nozzle hot since
@@ -455,6 +459,20 @@ class Core:
         self.warnings = _planner.preflight(plan, caps)
         for w in self.warnings:
             self._msg('P3 plan: ' + w)
+        if self.cfg['swap_match']:
+            groups, empty = self._spare_groups(plan)
+            if groups:
+                self.spares = groups
+                self.match_pending = (path, now)
+                self.state = 'match_ask'
+                self._match_ask(groups, empty)
+                return
+            self._msg('P3: automatic filament exchange (swap_match) is on, but no other input has the colour and'
+                      ' material of one this print uses%s: a runout gets the usual exchange'
+                      % (' (with filament)' if empty else '',))
+        self._begin_job(path, now)
+    def _begin_job(self, path, now):
+        plan = self.plan
         self._send_chunk(0.)
         line = self._start_line(plan, path)
         self._p3(line)
@@ -480,6 +498,9 @@ class Core:
         if self.calibrated():
             line += ' TO_EXTRUDER=%.1f PATH=%.1f' % (self.store['to_extruder'], self.store['path'])
             line += ' END_OUT=%.1f' % (self.end_out(),)
+        spares = sorted(set(k for v in self.spares.values() for k in v))
+        if spares:
+            line += ' SPARES=%s' % (','.join(str(k) for k in spares),)
         name = os.path.basename(path) if isinstance(path, str) else ''
         if name:
             line += ' NAME=%s' % (''.join(c if c.isalnum() or c in '._-' else '_' for c in name)[:40],)
@@ -654,6 +675,10 @@ class Core:
             return
         self._end_job()
     def _end_job(self):
+        if self.state == 'match_ask':
+            self._printer('RESPOND TYPE=command MSG="action:prompt_end"')
+            self._p3('JOB_MATCH_ASK CLEAR=1')
+            self.match_pending = None
         self._close_gone_prompt()
         self._drop_swap()
         self.gone = False
@@ -1120,23 +1145,74 @@ class Core:
             return True
         self._msg('P3: filament exchange of input %d ended with the job' % (s['input'],))
         return False
-    def _swap_match(self, i, j):
-        # another input with the colour and material of input i (the print file's slots), filament at its switch
-        # (P3 status 'present'; an older P3 without it: the P3 refuses an empty one itself)
-        plan = self.plan or {}
+    def _same_filament(self, plan, i):
+        # the other inputs with the colour and material of input i in the print file's slots
         cols, mats = plan.get('colours') or {}, plan.get('materials') or {}
         c, m = cols.get(i), (mats.get(i) or '').upper()
         if not c:
-            return None
+            return []
+        n = int(self.cfg['inputs'])
+        act = self._job().get('active')
+        return [k for k in sorted(cols) if k != i and cols[k] == c and (mats.get(k) or '').upper() == m
+                and k <= n and not (act and k > act)]
+    def _spare_groups(self, plan):
+        # {input the print uses: [inputs of its filament with filament at their switch]}, [those without filament]
+        present = self._job().get('present')
+        groups, empty = {}, []
+        for i in sorted(set(s[0] for s in plan['segments'])):
+            same = self._same_filament(plan, i)
+            have = [k for k in same if present is None or k in present]
+            empty += [k for k in same if k not in have and k not in empty]
+            if have:
+                groups[i] = have
+        return groups, empty
+    def _match_ask(self, groups, empty):
+        # the print start waits (paused in SPLICER_PRINT_START): Acknowledge / Abort, here and on the P3 screen
+        plan = self.plan
+        cols, mats = plan.get('colours') or {}, plan.get('materials') or {}
+        rows = ['input %d (%s %s) -> input %s' % (i, cols.get(i), mats.get(i, ''), ', '.join(str(k) for k in v))
+                for i, v in sorted(groups.items())]
+        r = lambda m: self._printer('RESPOND TYPE=command MSG="action:%s"' % (m,))
+        r('prompt_begin P3: automatic filament exchange is on')
+        r('prompt_text If an input runs out, the print goes on with another input of the same filament:')
+        for row in rows:
+            r('prompt_text %s' % (row,))
+        if empty:
+            r('prompt_text (same filament, but no filament at the switch, not used: input %s)'
+              % (', '.join(str(k) for k in empty),))
+        r('prompt_text Acknowledge: the P3 loads these inputs while it prepares. Abort: the print is cancelled.')
+        r('prompt_footer_button Acknowledge|SPLICER_SWAP ACTION=match_ok|primary')
+        r('prompt_footer_button Abort|SPLICER_SWAP ACTION=match_abort|error')
+        r('prompt_show')
+        code = ','.join('%d-%s-%s-%s' % (i, (cols.get(i) or '#').lstrip('#'), (mats.get(i) or '-').replace(' ', '_'),
+                                         '.'.join(str(k) for k in v)) for i, v in sorted(groups.items()))
+        self._p3('JOB_MATCH_ASK MATCH=%s%s' % (code, ' EMPTY=%s' % ('.'.join(str(k) for k in empty),) if empty else ''))
+        self._msg('P3: automatic filament exchange is on: %s. Acknowledge or abort (here or on the P3 screen)'
+                  % ('; '.join(rows),))
+    def _match_answer(self, ok):
+        if self.state != 'match_ask':
+            raise RuntimeError('SPLICER_SWAP: no automatic exchange question is open')
+        self._printer('RESPOND TYPE=command MSG="action:prompt_end"')
+        self._p3('JOB_MATCH_ASK CLEAR=1')
+        path, now = self.match_pending
+        self.match_pending = None
+        if ok:
+            self._msg('P3: automatic filament exchange acknowledged: the P3 loads input %s while it prepares'
+                      % (', '.join(str(k) for k in sorted(set(k for v in self.spares.values() for k in v))),))
+            self._begin_job(path, now)
+            return 'acknowledged'
+        self.spares = {}
+        self.state = 'idle'
+        self._msg('P3: automatic filament exchange not acknowledged: the print is cancelled')
+        self._printer(self.cfg['cancel_cmd'])
+        return 'aborted: print cancelled'
+    def _swap_match(self, i, j):
+        # an acknowledged stand-in for input i with filament at its switch (P3 status 'present'; an older P3
+        # without it: the P3 refuses an empty one itself)
         present = j.get('present')
-        for k in sorted(cols):
-            if k == i or cols[k] != c or (mats.get(k) or '').upper() != m:
-                continue
-            if present is not None and k not in present:
-                continue
-            if k > int(self.cfg['inputs']) or (j.get('active') and k > j['active']):
-                continue
-            return k
+        for k in self.spares.get(i) or []:
+            if present is None or k in present:
+                return k
         return None
     def _drop_swap(self):
         # the print stopped during an exchange: its dialog goes (its buttons would ask a P3 that no longer
@@ -1230,7 +1306,10 @@ class Core:
         r('prompt_show')
     def cmd_swap(self, inp=0, action=''):
         # SPLICER_SWAP [INPUT=n] [ACTION=eject|skip|load|use]: without ACTION an exchange of INPUT starts; use: INPUT
-        # takes the pieces of the input being exchanged from now on
+        # takes the pieces of the input being exchanged from now on. ACTION=match_ok|match_abort: the print start's
+        # swap_match question
+        if action in ('match_ok', 'match_abort'):
+            return self._match_answer(action == 'match_ok')
         sw = self._job().get('swap')
         if not inp:
             if not sw:
@@ -1344,6 +1423,8 @@ class Core:
     def _request(self, action, params):
         length = float(params.get('length') or 0.)
         printing = self.pr.get('printing')
+        if action in ('match_ok', 'match_abort'):
+            return self._match_answer(action == 'match_ok')
         if action == 'heat':
             t = float(params.get('temp') or 0.)
             mn = self.pr.get('min_extrude') or 170.
